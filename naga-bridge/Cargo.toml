@@ -1,0 +1,15 @@
+[package]
+name = "chroma_bridge"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
+
+[dependencies]
+naga = { version = "30.0.2", features = ["wgsl-in", "msl-out"] }
