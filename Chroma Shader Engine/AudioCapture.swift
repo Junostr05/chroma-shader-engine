@@ -111,22 +111,35 @@ nonisolated final class AudioCapture: @unchecked Sendable {
         }
         ring.withLock { r in
             let cap = r.samples.count
-            for i in 0..<frames {
-                r.samples[r.head] = scratch[i]
-                r.head = (r.head + 1) % cap
+            var done = 0
+            while done < frames {                          // up to the end of the ring, then round to its start
+                let chunk = min(frames - done, cap - r.head)
+                scratch.withUnsafeBufferPointer { src in
+                    r.samples.withUnsafeMutableBufferPointer { dst in
+                        (dst.baseAddress! + r.head).update(from: src.baseAddress! + done, count: chunk)
+                    }
+                }
+                r.head = (r.head + chunk) % cap
+                done += chunk
             }
             r.written += frames
         }
     }
 
-    /// The most recent `count` samples, oldest first (zeros where nothing has arrived yet).
+    /// The most recent `count` samples, oldest first (zeros where nothing has arrived yet). Copied in at most two blocks.
     func latest(_ count: Int) -> [Float] {
         ring.withLock { r in
             let cap = r.samples.count
             let n = min(count, cap)
             var out = [Float](repeating: 0, count: count)
-            for i in 0..<n {
-                out[count - 1 - i] = r.samples[(r.head - 1 - i + 2 * cap) % cap]
+            let start = (r.head - n + cap) % cap           // the n newest samples run from here up to head
+            out.withUnsafeMutableBufferPointer { o in
+                r.samples.withUnsafeBufferPointer { s in
+                    let dst = o.baseAddress! + (count - n)
+                    let first = min(n, cap - start)
+                    dst.update(from: s.baseAddress! + start, count: first)
+                    if first < n { (dst + first).update(from: s.baseAddress!, count: n - first) }
+                }
             }
             return out
         }

@@ -322,9 +322,9 @@ fn check_source(user: &str, lyrics: bool) -> Result<(), CompileError> {
         if declares && is_reserved(&t.text) {
             return Err(CompileError::new(format!("`{}` is a reserved name", t.text), t.line, t.column));
         }
-        if !lyrics
-            && (t.text.starts_with("chromaLyric") || t.text.starts_with("CHROMA_LYRIC") || LYRICS_NAMES.contains(&t.text.as_str()))
-        {
+        // The contract's own names are meant; a local of the shader's own called lyricLines is fine.
+        let frame_member = t.prev == '.' && t.prev_word == "frame" && LYRICS_NAMES.contains(&t.text.as_str());
+        if !lyrics && (t.text.starts_with("chromaLyric") || t.text.starts_with("CHROMA_LYRIC") || frame_member) {
             return Err(CompileError::new(
                 format!("`{}` is part of the lyrics: add \"lyrics\" to uses in the manifest", t.text),
                 t.line,
@@ -411,6 +411,81 @@ pub fn frame_layout() -> (Vec<(String, u32)>, u32) {
         }
     }
     (Vec::new(), 0)
+}
+
+// ---- what a shader needs ------------------------------------------------
+
+/// The `uses` and libraries a shader's source asks for, so a shader taken from Chroma runs with whatever manifest
+/// it came with (or none): what the source reads is switched on.
+#[derive(Debug, Default, PartialEq)]
+pub struct Inferred {
+    pub uses: Vec<String>,
+    pub libs: Vec<String>,
+}
+
+const FRAME_USES: &[(&str, &[&str])] = &[
+    ("lyrics", &["lyricsReady", "lyricsTiming", "lyricIndex", "lyricCount", "lyricLines", "lyricWords"]),
+    ("touch", &["touches", "touchTimes", "tap", "touchCount", "touchDown", "sinceTouch", "pinch", "tapCount", "downCount", "upCount", "newTaps", "newDowns", "newUps"]),
+    ("layout", &["elementRects", "elementStates", "tapElement", "downElement", "touchElements"]),
+    ("device", &["safeArea", "isTablet", "aspectRatio", "pixelsPerPoint", "landscape"]),
+    ("tilt", &["tilt"]),
+    ("smooth", &["tiltSmooth", "levelSmooth", "bassSmooth"]),
+    ("clip", &["clipReady"]),
+    ("text", &["textReady", "textAspect"]),
+];
+
+const NAME_USES: &[(&str, &[&str], &[&str])] = &[
+    // (use, exact names, prefixes)
+    ("lyrics", &[], &["chromaLyric", "CHROMA_LYRIC"]),
+    ("layout", &["chromaElement", "chromaElementState", "chromaElementSdf", "chromaInside", "chromaElementUv"], &["CHROMA_ELEMENT"]),
+    ("device", &["chromaSafeArea"], &[]),
+    ("clip", &["chromaClip", "chromaArtwork"], &[]),
+    ("text", &["chromaText"], &[]),
+    ("previous", &["chromaPrevious"], &[]),
+    ("state", &["chromaUpdate"], &[]),
+];
+
+const LIB_NAMES: &[(&str, &[&str], &[&str])] = &[
+    ("hash", &["chromaPcg", "chromaHashUnit", "chromaHashBits"], &["chromaHash1", "chromaHash2", "chromaHash3"]),
+    ("noise", &["chromaPerlin", "chromaSimplex", "chromaNoise3", "chromaFbm", "chromaVoronoi", "chromaGradient2"], &[]),
+    ("sdf", &["chromaRotate", "chromaFill", "chromaRectSdf"], &["chromaSd", "chromaOp"]),
+    ("color", &["chromaToLinear", "chromaToSrgb", "chromaOklab", "chromaFromOklab", "chromaMixOklab", "chromaHsv", "chromaRgbToHsv", "chromaPalette", "chromaLuminance"], &[]),
+    ("ease", &["chromaSmootherstep", "chromaPulse"], &["chromaEase"]),
+    ("digits", &[], &["chromaDigit", "chromaNumber", "CHROMA_DIGIT"]),
+];
+
+pub fn infer(user: &str) -> Inferred {
+    let mut out = Inferred::default();
+    let mut add = |list: &mut Vec<String>, name: &str| {
+        if !list.iter().any(|x| x == name) {
+            list.push(name.to_string());
+        }
+    };
+    for t in tokens(user) {
+        let frame_member = t.prev == '.' && t.prev_word == "frame";
+        if frame_member {
+            for (u, names) in FRAME_USES {
+                if names.contains(&t.text.as_str()) {
+                    add(&mut out.uses, u);
+                }
+            }
+        }
+        for (u, names, prefixes) in NAME_USES {
+            // `chromaUpdate` counts only where the shader defines it.
+            if *u == "state" && t.prev_word != "fn" {
+                continue;
+            }
+            if names.contains(&t.text.as_str()) || prefixes.iter().any(|p| t.text.starts_with(p)) {
+                add(&mut out.uses, u);
+            }
+        }
+        for (l, names, prefixes) in LIB_NAMES {
+            if names.contains(&t.text.as_str()) || prefixes.iter().any(|p| t.text.starts_with(p)) {
+                add(&mut out.libs, l);
+            }
+        }
+    }
+    out
 }
 
 // ---- compile -----------------------------------------------------------
@@ -784,6 +859,47 @@ mod tests {
             }",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn own_names_may_look_like_lyrics_names() {
+        let src = "fn chroma(uv: vec2f) -> vec4f {
+            var lyricLines = 3.0;
+            let lyricCount = lyricLines * 2.0;
+            return vec4f(lyricCount, uv, 1.0);
+        }";
+        compile_plain(src).unwrap();
+        // but the frame's own members still need "lyrics" in uses
+        let e = compile_plain("fn chroma(uv: vec2f) -> vec4f { return vec4f(frame.lyricLines[1].z); }").unwrap_err();
+        assert!(e.message.contains("lyrics"), "{e:?}");
+    }
+
+    #[test]
+    fn infers_what_a_shader_uses() {
+        let i = infer(
+            "var lyricLines = 1.0;
+            fn chromaUpdate(slot: u32, old: vec4f) -> vec4f { return old; }
+            fn chroma(uv: vec2f) -> vec4f {
+                let a = frame.lyricLines[1].z + frame.touches[0].x + f32(frame.tapElement);
+                let b = chromaPerlin(uv) + chromaSdCircle(uv, 1.0) + chromaEaseOutQuad(0.5) + chromaHash21(uv);
+                let c = chromaPrevious(uv).r + chromaElementSdf(uv, CHROMA_ELEMENT_PLAY, 0.1) + frame.tiltSmooth.x;
+                return vec4f(a + b + c);
+            }",
+        );
+        for u in ["lyrics", "touch", "layout", "previous", "state", "smooth"] {
+            assert!(i.uses.iter().any(|x| x == u), "{u} in {:?}", i.uses);
+        }
+        assert!(!i.uses.iter().any(|x| x == "tilt"), "tiltSmooth is not tilt: {:?}", i.uses);
+        for l in ["noise", "sdf", "ease", "hash"] {
+            assert!(i.libs.iter().any(|x| x == l), "{l} in {:?}", i.libs);
+        }
+        // a plain local called like a frame member asks for nothing
+        assert_eq!(infer("fn chroma(uv: vec2f) -> vec4f { var tap = 1.0; return vec4f(tap); }"), Inferred::default());
+        // and the inferred set compiles
+        let src = "fn chroma(uv: vec2f) -> vec4f { return vec4f(frame.lyricLines[1].z + chromaPerlin(uv)); }";
+        let i = infer(src);
+        let cfg = Config { libs: i.libs, lyrics: i.uses.iter().any(|u| u == "lyrics"), ..Default::default() };
+        compile(src, &cfg).unwrap();
     }
 
     #[test]

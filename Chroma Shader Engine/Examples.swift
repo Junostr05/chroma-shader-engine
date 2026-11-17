@@ -9,7 +9,7 @@ struct ShaderExample: Identifiable {
 
 /// Built-in shaders, to try the engine with until shaders are loaded from a folder.
 enum Examples {
-    static let all: [ShaderExample] = [breath, ripples, counters, nowPlaying, playerGlow]
+    static let all: [ShaderExample] = [breath, ripples, counters, nowPlaying, playerGlow, DitherSmoke.example]
 
     static let breath = ShaderExample(
         name: "Breath",

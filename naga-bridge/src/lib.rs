@@ -135,3 +135,21 @@ pub unsafe extern "C" fn chroma_string_free(s: *mut c_char) {
         drop(CString::from_raw(s));
     }
 }
+
+/// What a shader's source needs: lines of "use|name" and "lib|name". Free with `chroma_string_free`.
+///
+/// # Safety
+/// `source` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn chroma_infer(source: *const c_char) -> *mut c_char {
+    let text = if source.is_null() { "" } else { CStr::from_ptr(source).to_str().unwrap_or("") };
+    let i = compile::infer(text);
+    let mut s = String::new();
+    for u in i.uses {
+        s.push_str(&format!("use|{u}\n"));
+    }
+    for l in i.libs {
+        s.push_str(&format!("lib|{l}\n"));
+    }
+    cstring(s)
+}

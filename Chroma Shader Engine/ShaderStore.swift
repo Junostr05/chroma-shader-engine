@@ -22,10 +22,16 @@ final class ShaderStore {
     var diskChanged = false
     var failure: ShaderFailure?
     var failureInManifest = false
+    /// What the app filled in for the shader (uses and libraries its source asks for, a manifest found in the text).
+    var note = ""
+    @ObservationIgnored private var movedManifest = false
+    @ObservationIgnored private var needsSave = false
     var controls: [ParamControl] = [] {
         didSet { renderer?.paramSlots = ParamControl.slots(controls) }
     }
     var audioLevel: Float = 0
+    /// "Title — Artist" of what is playing, for the window's subtitle.
+    var nowPlayingTitle = ""
     var audioStatus: AudioAnalyzer.Status = .starting
     var health: ShaderHealth = .ok
     var gpuMilliseconds = 0.0
@@ -38,13 +44,19 @@ final class ShaderStore {
             renderer?.player = player
             player.nowPlaying = renderer?.feed.nowPlaying
             renderer?.onAudio = { [weak self] status, level in
-                self?.audioStatus = status
-                self?.audioLevel = level
+                guard let self else { return }
+                // Only what changed is published: every write wakes the views that read it.
+                if status != self.audioStatus { self.audioStatus = status }
+                if abs(level - self.audioLevel) > 0.01 { self.audioLevel = level }
+                let title = self.renderer?.feed.nowPlaying.track.map { "\($0.title) — \($0.artist)" } ?? ""
+                if self.nowPlayingTitle != title { self.nowPlayingTitle = title }
             }
             renderer?.onHealth = { [weak self] health, gpu, info in
-                self?.health = health
-                self?.gpuMilliseconds = gpu
-                self?.renderInfo = info
+                guard let self else { return }
+                if health != self.health { self.health = health }
+                let rounded = (gpu * 10).rounded() / 10
+                if rounded != self.gpuMilliseconds { self.gpuMilliseconds = rounded }
+                if info != self.renderInfo { self.renderInfo = info }
             }
         }
     }
@@ -78,11 +90,20 @@ final class ShaderStore {
     }
 
     private func loadFiles(_ item: ShaderItem) {
+        movedManifest = false
         guard let files = library.read(item) else { return }
         selected = item
         source = files.source
         manifestJSON = files.manifest
         dirty = false
+        // A file that holds the shader and its manifest together is split, and saved apart once it runs.
+        if let split = Self.splitTrailingManifest(source) {
+            source = split.code
+            manifestJSON = split.manifest
+            movedManifest = true
+            dirty = true
+            needsSave = true
+        }
         diskChanged = false
         lastStamp = library.stamp(of: item)
     }
@@ -127,6 +148,12 @@ final class ShaderStore {
     /// The text changed: run it after a short pause, and keep it once it runs.
     func edited() {
         dirty = true
+        // A manifest pasted behind the shader's code (as Chroma shows them together) goes where it belongs.
+        if let split = Self.splitTrailingManifest(source) {
+            source = split.code
+            manifestJSON = split.manifest
+            movedManifest = true
+        }
         applyTask?.cancel()
         applyTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
@@ -157,7 +184,14 @@ final class ShaderStore {
     func apply(keepValues: Bool = true) {
         guard let renderer else { return }
         do {
-            let manifest = try ShaderManifest.parse(manifestJSON)
+            var manifest = try ShaderManifest.parse(manifestJSON)
+            let added = manifest.addInferred(from: source)
+            let params = manifest.addMissingParams(from: source)
+            var parts: [String] = []
+            if movedManifest { parts.append("Manifest aus dem Shadertext übernommen") }
+            if !added.isEmpty { parts.append("automatisch eingeschaltet: " + added.joined(separator: ", ")) }
+            if !params.isEmpty { parts.append("Parameter nicht im Manifest, als Regler 0…1 angelegt: " + params.joined(separator: ", ")) }
+            note = parts.joined(separator: " · ")
             failureInManifest = false
             failure = renderer.setShader(source, manifest: manifest)
             if failure == nil {
@@ -171,10 +205,29 @@ final class ShaderStore {
                 }
                 controls = fresh
                 renderer.paramSlots = ParamControl.slots(controls)
+                if needsSave { needsSave = false; save() }
             }
         } catch {
             failureInManifest = true
             failure = ShaderFailure(message: "manifest: \(error)", line: 0, column: 0)
         }
+    }
+
+    /// Shader text that ends with a manifest (`{ "contract": 1, ... }`), maybe inside code fences: the code and the manifest.
+    static func splitTrailingManifest(_ text: String) -> (code: String, manifest: String)? {
+        guard let re = try? NSRegularExpression(pattern: #"(?m)^[ \t]*\{[ \t\r\n]*"contract""#) else { return nil }
+        let ns = text as NSString
+        guard let m = re.matches(in: text, range: NSRange(location: 0, length: ns.length)).last else { return nil }
+        func unfenced(_ s: String) -> String {
+            s.split(separator: "\n", omittingEmptySubsequences: false)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
+                .joined(separator: "\n")
+        }
+        let tail = unfenced(ns.substring(from: m.range.location)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = tail.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              object["contract"] != nil else { return nil }
+        let code = unfenced(ns.substring(to: m.range.location)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (code + "\n", tail + "\n")
     }
 }

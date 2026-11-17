@@ -1,14 +1,21 @@
 import SwiftUI
 
-/// The editor for the open shader: its two files, live errors, and where it is saved.
+/// The editor for the open shader: its two files, live errors, and whether it is saved.
 struct EditorPanel: View {
     let store: ShaderStore
     @State private var file: EditorFile = .shader
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            Picker("Datei", selection: $file) {
+                ForEach(EditorFile.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(10)
+
             if store.diskChanged { diskBanner }
+            Divider()
             CodeEditor(
                 text: binding,
                 language: file == .shader ? .wgsl : .json,
@@ -17,12 +24,10 @@ struct EditorPanel: View {
                 onJumpHandled: { store.jump = nil },
                 onEdit: { store.edited() })
                 .id("\(store.selected?.name ?? "")/\(file.rawValue)")
-            errorBar
+            Divider()
+            statusBar
         }
-        .frame(minWidth: 380)
-        .background(.background)
-        // Command-S saves.
-        .background(Button("") { store.save() }.keyboardShortcut("s", modifiers: .command).opacity(0))
+        .background(Color(nsColor: .textBackgroundColor))
     }
 
     private var binding: Binding<String> {
@@ -39,61 +44,54 @@ struct EditorPanel: View {
         return (f.line > 0 && !store.failureInManifest && file == .shader) ? f.line : 0
     }
 
-    private var header: some View {
-        HStack(spacing: 10) {
-            Picker("", selection: $file) {
-                ForEach(EditorFile.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 260)
-            Spacer()
-            if store.dirty {
-                Circle().fill(.orange).frame(width: 8, height: 8).help("Nicht gesichert")
-            }
-            Button("Sichern") { store.save() }
-                .disabled(!store.dirty)
-        }
-        .padding(8)
-    }
-
     private var diskBanner: some View {
-        HStack {
-            Text("Die Dateien wurden außerhalb geändert.").font(.caption)
+        HStack(spacing: 10) {
+            Label("Die Dateien wurden außerhalb geändert.", systemImage: "arrow.triangle.2.circlepath")
+                .font(.callout)
             Spacer()
             Button("Neu laden") { store.reloadFromDisk() }
             Button("Meine behalten") { store.save() }
         }
-        .padding(8)
-        .background(.yellow.opacity(0.2))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.yellow.opacity(0.18))
     }
 
-    @ViewBuilder
-    private var errorBar: some View {
-        if let f = store.failure {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+    private var statusBar: some View {
+        HStack(alignment: .top, spacing: 8) {
+            if let f = store.failure {
+                Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(f.line > 0 ? "Zeile \(f.line), Spalte \(f.column)" : (store.failureInManifest ? "Manifest" : "Shader"))
-                        .font(.caption.bold())
-                    Text(f.message).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        .font(.callout.bold())
+                    Text(f.message)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 if f.line > 0 {
                     Button("Zur Zeile") { store.jump = (.shader, f.line, max(f.column, 1)); file = .shader }
                 } else if store.failureInManifest && file != .manifest {
-                    Button("Manifest") { file = .manifest }
+                    Button("Manifest zeigen") { file = .manifest }
                 }
-            }
-            .padding(8)
-            .background(.red.opacity(0.12))
-        } else {
-            HStack {
+            } else {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                Text("Läuft").font(.caption)
-                Spacer()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Läuft").font(.callout)
+                    if !store.note.isEmpty {
+                        Text(store.note).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 8)
             }
-            .padding(8)
+            if store.dirty {
+                Text("Ungesichert").font(.caption).foregroundStyle(.secondary)
+            }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
     }
 }

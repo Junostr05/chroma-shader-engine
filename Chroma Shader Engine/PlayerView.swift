@@ -16,6 +16,11 @@ struct PlayerOverlay: View {
                 let duration = track?.duration ?? 0
                 let shown = model.dragging ? model.dragFraction * duration : position
                 ZStack(alignment: .topLeading) {
+                    // A soft dark veil top and bottom, as real players have, so white controls read on any shader.
+                    LinearGradient(colors: [.black.opacity(0.32), .clear], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.16))
+                        .frame(width: geo.size.width, height: geo.size.height)
+                    LinearGradient(colors: [.clear, .black.opacity(0.42)], startPoint: UnitPoint(x: 0.5, y: 0.5), endPoint: .bottom)
+                        .frame(width: geo.size.width, height: geo.size.height)
                     place(Element.context, layout, k) {
                         Text("PLAYING FROM YOUR LIBRARY").font(.system(size: 10 * k, weight: .semibold)).tracking(1)
                             .foregroundStyle(.white.opacity(0.75))
@@ -79,7 +84,7 @@ struct PlayerOverlay: View {
                     place(Element.queue, layout, k) { button("list.bullet", k, Element.queue, size: 18) }
                     place(Element.share, layout, k) { button("square.and.arrow.up", k, Element.share, size: 18) }
                 }
-                .shadow(color: .black.opacity(0.35), radius: 3)
+                .shadow(color: .black.opacity(0.5), radius: 4)
             }
         }
         .allowsHitTesting(false)

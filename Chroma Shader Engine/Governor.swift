@@ -22,6 +22,10 @@ final class Governor {
     private(set) var scaleFactor = 1.0
     private(set) var gpuAverage = 0.0                   // seconds
     private(set) var recent: [Double] = []              // the last frames' GPU times
+    /// What one frame costs with the GPU at full clock speed, measured by a short burst of frames. The GPU slows down
+    /// when it has little to do, so the live times of a cheap shader look several times too high; deciding by those
+    /// would cut the frame rate of a shader that has plenty of room, which slows the GPU further. nil until measured.
+    private(set) var baseCost: Double?
 
     private var manifestFPS = 60
     private var frames = 0
@@ -35,11 +39,18 @@ final class Governor {
         scaleFactor = 1
         gpuAverage = 0
         recent = []
+        baseCost = nil
         frames = 0
         overBudget = 0
         scaleLowered = false
         overAfterScale = 0
         health = .ok
+    }
+
+    /// A burst of frames was timed with the GPU at full clock speed.
+    func calibrated(cost seconds: Double) {
+        baseCost = seconds
+        overBudget = 0
     }
 
     /// Takes one frame's GPU time. Returns true when the frame rate or the size changed.
@@ -51,8 +62,9 @@ final class Governor {
         gpuAverage = frames <= 1 ? gpuTime : gpuAverage + (gpuTime - gpuAverage) * 0.1
         guard frames > 30 else { return false }          // the first frames compile and warm up
 
+        let cost = baseCost ?? gpuAverage
         let budget = 0.4 / Double(fps)
-        if gpuAverage > budget {
+        if cost > budget {
             overBudget += dt
         } else {
             overBudget = max(overBudget - dt, 0)
@@ -63,22 +75,23 @@ final class Governor {
         overBudget = 0
         if fps > 30 {
             fps = fps >= 120 ? 60 : 30
-            health = .slowed("Frame rate lowered to \(fps): the GPU needs \(ms(gpuAverage)) a frame")
+            health = .slowed("Frame rate lowered to \(fps): the GPU needs \(ms(cost)) a frame")
             return true
         }
         // At 30 frames a second already: only a really slow shader is drawn smaller, then set aside.
-        if gpuAverage > 0.040 {
+        if cost > 0.040 {
             if !scaleLowered {
                 scaleLowered = true
                 scaleFactor = 0.7
-                health = .slowed("Drawn at 70 % of its size: the GPU needs \(ms(gpuAverage)) a frame")
+                health = .slowed("Drawn at 70 % of its size: the GPU needs \(ms(cost)) a frame")
                 frames = 0
+                baseCost = nil                  // a smaller picture costs less: measure again
                 return true
             }
             overAfterScale += 1
             if overAfterScale >= 3 {
                 health = .stopped(title: "Too slow",
-                                  detail: "It averaged \(ms(gpuAverage)) of GPU a frame even drawn smaller. Try the cost map ideas: fewer loop steps, fewer texture reads, a lower scale. \(report())")
+                                  detail: "It needs \(ms(cost)) of GPU a frame even drawn smaller. Try the cost map ideas: fewer loop steps, fewer texture reads, a lower scale. \(report())")
                 return true
             }
         }

@@ -21,10 +21,26 @@ final class ShaderLibrary {
         root = base.appendingPathComponent("Chroma Shader Engine/Shaders", isDirectory: true)
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         scan()
-        if items.isEmpty {
-            for e in Examples.all { _ = try? create(name: Self.folderName(for: e), manifest: e.manifest, source: e.source) }
-            scan()
+        seedBuiltIns()
+    }
+
+    /// Puts the built-in shaders in the folder. Each one is put there once: a shader that was removed on purpose stays
+    /// removed, and a new built-in shows up the next time the app starts.
+    private func seedBuiltIns() {
+        let key = "seededShaders"
+        var seeded = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        if UserDefaults.standard.stringArray(forKey: key) == nil, !items.isEmpty {
+            // A folder that was filled before this list existed: what was built in then counts as put there.
+            seeded = ["Breath", "Ripples", "Counters", "Now Playing", "Player Glow"]
         }
+        for e in Examples.all {
+            let name = Self.folderName(for: e)
+            guard !seeded.contains(name) else { continue }
+            if item(named: name) == nil { _ = try? create(name: name, manifest: e.manifest, source: e.source) }
+            seeded.insert(name)
+        }
+        UserDefaults.standard.set(Array(seeded), forKey: key)
+        scan()
     }
 
     /// Looks at the folder again; true when the list changed.

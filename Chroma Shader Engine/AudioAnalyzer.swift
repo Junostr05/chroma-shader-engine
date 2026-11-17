@@ -41,6 +41,23 @@ final class AudioAnalyzer {
     private let imagp = UnsafeMutablePointer<Float>.allocate(capacity: fftSize / 2)
     private var squares = [Float](repeating: 0, count: fftSize / 2)
     private var binDB = [Float](repeating: 0, count: fftSize / 2)
+    private var ampBuf = [Float](repeating: 0, count: fftSize / 2)       // amplitude of each FFT bin
+    private var bandDBBuf = [Float](repeating: -140, count: bandCount)
+    private var bandsBuf = [Float](repeating: 0, count: bandCount)
+
+    // The bands' edges and centres never change, so they are worked out once (not with pow() every frame).
+    private let bandLo: [Float]
+    private let bandHi: [Float]
+    private let bandCenter: [Float]
+    private let bassBands: Range<Int>
+    private let midBands: Range<Int>
+    private let trebleBands: Range<Int>
+    private let fluxWeights: [Float]            // the bands up to 5 kHz, bass counting double
+    private let fluxWeightSum: Float
+    // Pitch class of each FFT bin between C3 and 2 kHz, for one bin width.
+    private var pitchClassWidth: Float = 0
+    private var pitchClasses: [Int] = []
+    private var pitchFirstBin = 0
     private var features = AudioFeatures()
     private var silentFor: Float = 0
     private var started = false
@@ -67,6 +84,22 @@ final class AudioAnalyzer {
 
     init() {
         fft = vDSP_create_fftsetup(11, FFTRadix(kFFTRadix2))!
+        let ratio = Self.maxFrequency / Self.minFrequency
+        let count = Float(Self.bandCount)
+        bandLo = (0..<Self.bandCount).map { Self.minFrequency * pow(ratio, Float($0) / count) }
+        bandHi = (0..<Self.bandCount).map { Self.minFrequency * pow(ratio, Float($0 + 1) / count) }
+        let centers = (0..<Self.bandCount).map { Self.minFrequency * pow(ratio, (Float($0) + 0.5) / count) }
+        bandCenter = centers
+        func range(_ from: Float, _ to: Float) -> Range<Int> {
+            let idx = centers.indices.filter { centers[$0] >= from && centers[$0] < to }
+            return (idx.first ?? 0)..<((idx.last ?? -1) + 1)
+        }
+        bassBands = range(0, 150)
+        midBands = range(150, 2000)
+        trebleBands = range(2000, 12000)
+        let weights = centers.filter { $0 <= 5000 }.map { $0 < 200 ? Float(2) : Float(1) }
+        fluxWeights = weights
+        fluxWeightSum = weights.reduce(0, +)
         // A plain Hann window (mean 0.5), which the amplitude scaling in update() assumes.
         vDSP_hann_window(&window, vDSP_Length(Self.fftSize), Int32(vDSP_HANN_DENORM))
     }
@@ -103,15 +136,18 @@ final class AudioAnalyzer {
     func update(deltaTime dt: Float) -> AudioFeatures {
         let n = Self.fftSize
         let samples = capture.latest(n + 1024)
-        let recent = Array(samples.suffix(n))
         let sampleRate = Float(capture.sampleRate)
 
+        // The newest 2048 samples are the last of `samples`; no copy of them is made.
         var rms: Float = 0
-        vDSP_rmsqv(recent, 1, &rms, vDSP_Length(n))
+        samples.withUnsafeBufferPointer { sp in
+            let recent = sp.baseAddress! + 1024
+            vDSP_rmsqv(recent, 1, &rms, vDSP_Length(n))
+            vDSP_vmul(recent, 1, window, 1, &windowed, 1, vDSP_Length(n))
+        }
         let hasSignal = rms > 1e-5
 
         // Spectrum.
-        vDSP_vmul(recent, 1, window, 1, &windowed, 1, vDSP_Length(n))
         var split = DSPSplitComplex(realp: realp, imagp: imagp)
         windowed.withUnsafeBufferPointer { wp in
             wp.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: n / 2) { c in
@@ -123,10 +159,15 @@ final class AudioAnalyzer {
         // vDSP's real FFT is scaled by 2 and a Hann window halves a sine's peak, so amplitude A reads
         // A * n / 2 here: amplitude = 2 * |X| / n, and a full-scale sine is 0 dB.
         let binCount = n / 2
-        for k in 0..<binCount {
-            let amp = 2 * squares[k].squareRoot() / Float(n)
-            binDB[k] = 20 * log10(max(amp, 1e-7))
-        }
+        var count = Int32(binCount)
+        vvsqrtf(&ampBuf, squares, &count)
+        var scale = 2 / Float(n)
+        vDSP_vsmul(ampBuf, 1, &scale, &ampBuf, 1, vDSP_Length(binCount))
+        var floorAmp: Float = 1e-7
+        vDSP_vthr(ampBuf, 1, &floorAmp, &ampBuf, 1, vDSP_Length(binCount))
+        vvlog10f(&binDB, ampBuf, &count)
+        var twenty: Float = 20
+        vDSP_vsmul(binDB, 1, &twenty, &binDB, 1, vDSP_Length(binCount))
         binDB[0] = binDB[1]
 
         let binWidth = sampleRate / Float(n)
@@ -138,34 +179,30 @@ final class AudioAnalyzer {
         }
 
         // Band levels in dB.
-        let ratio = Self.maxFrequency / Self.minFrequency
-        var bandDB = [Float](repeating: -140, count: Self.bandCount)
         for b in 0..<Self.bandCount {
-            let lo = Self.minFrequency * pow(ratio, Float(b) / Float(Self.bandCount))
-            let hi = Self.minFrequency * pow(ratio, Float(b + 1) / Float(Self.bandCount))
+            let lo = bandLo[b], hi = bandHi[b]
             let firstBin = Int((lo / binWidth).rounded(.up))
             let lastBin = min(Int(hi / binWidth), binCount - 1)
             if lastBin >= firstBin && firstBin >= 1 {
                 var db: Float = -200
                 for k in firstBin...lastBin { db = max(db, binDB[k]) }
-                bandDB[b] = db
+                bandDBBuf[b] = db
             } else {
-                bandDB[b] = bin(at: (lo * hi).squareRoot())
+                bandDBBuf[b] = bin(at: bandCenter[b])
             }
         }
 
         // Automatic gain, so quiet playback still fills the range: the loudest band recently seen sits near
         // -12 dB, with at most 30 dB of boost (never into the noise floor).
         if hasSignal {
-            peakDB = max(bandDB.max() ?? -140, peakDB - 2 * dt)
+            peakDB = max(bandDBBuf.max() ?? -140, peakDB - 2 * dt)
         }
         let boost = hasSignal ? min(max(-12 - peakDB, 0), 30) : 0
 
-        var bands = [Float](repeating: 0, count: Self.bandCount)
         var centroidNum: Float = 0, centroidDen: Float = 0
         for b in 0..<Self.bandCount {
-            let v = clamp01((bandDB[b] + boost + 70) / 60)
-            bands[b] = v
+            let v = clamp01((bandDBBuf[b] + boost + 70) / 60)
+            bandsBuf[b] = v
             centroidNum += v * Float(b)
             centroidDen += v
         }
@@ -176,23 +213,21 @@ final class AudioAnalyzer {
         let release = 1 - exp(-dt / 0.12)
         for b in 0..<Self.bandCount {
             let old = features.spectrum[b]
-            features.spectrum[b] = old + (bands[b] - old) * (bands[b] > old ? attack : release)
+            features.spectrum[b] = old + (bandsBuf[b] - old) * (bandsBuf[b] > old ? attack : release)
         }
 
-        func region(_ from: Float, _ to: Float) -> Float {
-            var sum: Float = 0, count: Float = 0, top: Float = 0
-            for b in 0..<Self.bandCount {
-                let f = Self.minFrequency * pow(ratio, (Float(b) + 0.5) / Float(Self.bandCount))
-                if f >= from && f < to {
-                    let v = features.spectrum[b]
-                    sum += v; count += 1; top = max(top, v)
-                }
+        func region(_ r: Range<Int>) -> Float {
+            guard !r.isEmpty else { return 0 }
+            var sum: Float = 0, top: Float = 0
+            for b in r {
+                let v = features.spectrum[b]
+                sum += v; top = max(top, v)
             }
-            return count > 0 ? 0.5 * (sum / count) + 0.5 * top : 0
+            return 0.5 * (sum / Float(r.count)) + 0.5 * top
         }
-        features.bass = region(0, 150)
-        features.mid = region(150, 2000)
-        features.treble = region(2000, 12000)
+        features.bass = region(bassBands)
+        features.mid = region(midBands)
+        features.treble = region(trebleBands)
 
         let oldLevel = features.level
         features.level = oldLevel + (levelNow - oldLevel) * (levelNow > oldLevel ? attack : release)
@@ -202,7 +237,7 @@ final class AudioAnalyzer {
         features.motionRate = 0.35 + 0.9 * features.level
         features.wave = oscilloscope(samples)
 
-        trackBeat(bands: bands, dt: dt, active: hasSignal)
+        trackBeat(bands: bandsBuf, dt: dt, active: hasSignal)
         updateKey(binWidth: binWidth, dt: dt, active: hasSignal)
 
         // Is there any signal at all (or is the permission missing)?
@@ -218,15 +253,10 @@ final class AudioAnalyzer {
     private func trackBeat(bands: [Float], dt: Float, active: Bool) {
         // Onset strength: spectral flux (positive change) over 30 Hz - 5 kHz, bass counting double.
         var flux: Float = 0
-        var weightSum: Float = 0
-        let ratio = Self.maxFrequency / Self.minFrequency
-        for b in 0..<Self.bandCount {
-            let f = Self.minFrequency * pow(ratio, (Float(b) + 0.5) / Float(Self.bandCount))
-            if f > 5000 { break }
-            let w: Float = f < 200 ? 2 : 1
-            flux += max(bands[b] - previousBands[b], 0) * w
-            weightSum += w
+        for b in 0..<fluxWeights.count {
+            flux += max(bands[b] - previousBands[b], 0) * fluxWeights[b]
         }
+        let weightSum = fluxWeightSum
         previousBands = bands
         flux = active ? flux / max(weightSum, 1) : 0
 
@@ -330,16 +360,18 @@ final class AudioAnalyzer {
     private func updateKey(binWidth: Float, dt: Float, active: Bool) {
         var raw = [Float](repeating: 0, count: 12)
         if active {
-            let first = Int((130 / binWidth).rounded(.up))
-            let last = min(Int(2000 / binWidth), binDB.count - 1)
-            if first < last {
-                for k in first...last {
-                    let f = Float(k) * binWidth
-                    let midi = 69 + 12 * log2(f / 440)
-                    let pc = ((Int(midi.rounded()) % 12) + 12) % 12     // 0 = C
-                    raw[pc] += pow(10, binDB[k] / 20)
-                }
+            if pitchClassWidth != binWidth {          // only when the sample rate changes
+                pitchClassWidth = binWidth
+                pitchFirstBin = Int((130 / binWidth).rounded(.up))
+                let last = min(Int(2000 / binWidth), binDB.count - 1)
+                pitchClasses = pitchFirstBin < last
+                    ? (pitchFirstBin...last).map { k in
+                        let midi = 69 + 12 * log2(Float(k) * binWidth / 440)
+                        return ((Int(midi.rounded()) % 12) + 12) % 12      // 0 = C
+                    }
+                    : []
             }
+            for (i, pc) in pitchClasses.enumerated() { raw[pc] += ampBuf[pitchFirstBin + i] }
         }
         let top = raw.max() ?? 0
         let k = 1 - exp(-dt / 0.4)

@@ -72,14 +72,58 @@ struct ShaderManifest {
         return lines.joined(separator: "\n")
     }
 
+    /// Switches on what the shader's source asks for: the `uses` and libraries a Chroma shader needs run with whatever
+    /// manifest it came with. Returns what was added.
+    mutating func addInferred(from source: String) -> [String] {
+        guard let raw = source.withCString({ chroma_infer($0) }) else { return [] }
+        defer { chroma_string_free(raw) }
+        var added: [String] = []
+        for line in String(cString: raw).split(separator: "\n") {
+            let p = line.split(separator: "|").map(String.init)
+            guard p.count == 2 else { continue }
+            if p[0] == "use", !uses.contains(p[1]) {
+                uses.append(p[1]); added.append(p[1])
+            } else if p[0] == "lib", !libs.contains(where: { $0.hasPrefix(p[1] + "@") }) {
+                libs.append("\(p[1])@1"); added.append(p[1])
+            }
+        }
+        return added
+    }
+
+    /// Params the shader reads as `params.xyz` that the manifest does not declare are added as sliders from 0 to 1, so the
+    /// shader runs; the manifest still says what a param really is (a colour, a choice, another range). Returns their ids.
+    mutating func addMissingParams(from source: String) -> [String] {
+        let code = source.split(separator: "\n", omittingEmptySubsequences: false).map { line -> Substring in
+            if let r = line.range(of: "//") { return line[..<r.lowerBound] }
+            return line
+        }.joined(separator: "\n")
+        guard let re = try? NSRegularExpression(pattern: #"\bparams\.([a-z][A-Za-z0-9]*)"#) else { return [] }
+        var added: [String] = []
+        var slots = params.reduce(0) { $0 + ($1.type == .color ? 3 : 1) }
+        let limit = usesParams32 ? 32 : 16
+        let ns = code as NSString
+        for m in re.matches(in: code, range: NSRange(location: 0, length: ns.length)) {
+            let id = ns.substring(with: m.range(at: 1))
+            guard !params.contains(where: { $0.id == id }), slots < limit else { continue }
+            var p = Param(id: id, label: String(id.prefix(32)).capitalized, type: .float)
+            p.min = 0; p.max = 1; p.defaultValue = .number(0.5)
+            params.append(p)
+            added.append(id)
+            slots += 1
+        }
+        return added
+    }
+
     // MARK: parsing
 
     static func parse(_ json: String) throws -> ShaderManifest {
-        let size = json.utf8.count
-        guard size <= maxBytes else { throw ManifestError("the manifest is \(size) bytes; the limit is \(maxBytes)") }
         let object: Any
         do { object = try JSONSerialization.jsonObject(with: Data(json.utf8)) }
         catch { throw ManifestError("not valid JSON: \((error as NSError).localizedDescription)") }
+        // The limit counts the manifest the way Postgres prints jsonb (no layout, ": " and ", " between things), so
+        // indentation and line breaks in the file do not count.
+        let size = jsonbText(object).utf8.count
+        guard size <= maxBytes else { throw ManifestError("the manifest is \(size) bytes as stored; the limit is \(maxBytes)") }
         guard let top = object as? [String: Any] else { throw ManifestError("the manifest must be a JSON object") }
         try checkKeys(top, allowed: ["contract", "name", "description", "fps", "scale", "uses", "needsLyrics", "libs", "texts", "params"], in: "the manifest")
 
@@ -255,6 +299,41 @@ struct ShaderManifest {
     }
 
     // MARK: helpers
+
+    /// The manifest as Postgres prints a jsonb value: `{"a": 1, "b": [1, 2]}`, numbers in plain decimal.
+    static func jsonbText(_ value: Any) -> String {
+        if let dict = value as? [String: Any] {
+            return "{" + dict.keys.sorted().map { jsonbString($0) + ": " + jsonbText(dict[$0]!) }.joined(separator: ", ") + "}"
+        }
+        if let list = value as? [Any] {
+            return "[" + list.map { jsonbText($0) }.joined(separator: ", ") + "]"
+        }
+        if let s = value as? String { return jsonbString(s) }
+        if value is NSNull { return "null" }
+        if let n = value as? NSNumber {
+            if isBool(n) { return n.boolValue ? "true" : "false" }
+            let d = n.doubleValue
+            if d == d.rounded(), abs(d) < 1e15 { return String(Int64(d)) }
+            return Decimal(string: "\(d)").map { "\($0)" } ?? "\(d)"
+        }
+        return "null"
+    }
+
+    private static func jsonbString(_ s: String) -> String {
+        var out = "\""
+        for c in s.unicodeScalars {
+            switch c {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if c.value < 0x20 { out += String(format: "\\u%04x", c.value) } else { out.unicodeScalars.append(c) }
+            }
+        }
+        return out + "\""
+    }
 
     private static func checkKeys(_ d: [String: Any], allowed: Set<String>, in what: String) throws {
         for k in d.keys.sorted() where !allowed.contains(k) { throw ManifestError("unknown field `\(k)` in \(what)") }

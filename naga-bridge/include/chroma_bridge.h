@@ -23,6 +23,9 @@ typedef struct ChromaCompileResult {
 ChromaCompileResult *chroma_compile(const char *source, const char *config);
 void chroma_compile_free(ChromaCompileResult *result);
 
+// What a shader's source asks for: lines of "use|name" and "lib|name". Free with chroma_string_free.
+char *chroma_infer(const char *source);
+
 // Layout of the `frame` uniform: "size N\n" then "name offset\n" per member.
 // Free with chroma_string_free.
 char *chroma_frame_layout(void);

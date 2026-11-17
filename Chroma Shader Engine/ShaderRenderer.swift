@@ -74,6 +74,15 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     private var lastDelta = 1.0 / 60
     private var reportedHealth = ShaderHealth.ok
 
+    // CHROMA_PROFILE=1 prints, every two seconds, where a frame's CPU time goes (milliseconds) and the GPU time.
+    private let profiling = ProcessInfo.processInfo.environment["CHROMA_PROFILE"] != nil
+    private var profSums = [Double](repeating: 0, count: 6)    // audio, player, track, frame, encode, total
+    private var profFrames = 0
+    private var profStart = CACurrentMediaTime()
+    private var profWorst = 0.0                                // the longest gap between two frames
+    private var profLate = 0                                   // gaps over 25 ms
+    private var profLast = CACurrentMediaTime()
+
     init?(view: MTKView) {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
         self.device = device
@@ -177,6 +186,15 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         do {
             let options = MTLCompileOptions()
             options.fastMathEnabled = false         // the contract maps NaN to 0, so NaN must survive
+            if #available(macOS 15.0, *) {
+                switch ProcessInfo.processInfo.environment["CHROMA_MATH"] {
+                case "fast": options.mathMode = .fast
+                case "relaxed": options.mathMode = .relaxed
+                case "safe": options.mathMode = .safe
+                // Relaxed lets the compiler reorder and approximate but still honours NaN, which the contract maps to 0.
+                default: options.mathMode = .relaxed
+                }
+            }
             let library = try device.makeLibrary(source: String(cString: msl), options: options)
             let d = MTLRenderPipelineDescriptor()
             d.vertexFunction = library.makeFunction(name: String(cString: vs))
@@ -325,6 +343,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         lastDelta = Double(dt)
         lastFrame = now
         time += dt
+        let tStart = CACurrentMediaTime()
         let heard = audio.update(deltaTime: dt)
         motionTime += dt * heard.motionRate
         audioReportClock += dt
@@ -333,12 +352,16 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             onAudio?(audio.status, heard.level)
         }
         updateSound(spectrum: heard.spectrum, wave: heard.wave)
+        let tAudio = CACurrentMediaTime()
         let pf = player?.frameData(now: now, deltaTime: dt) ?? PlayerFrame()
+        let tPlayer = CACurrentMediaTime()
         // Points are the device's: the drawn area is that many pixels across.
         let ppp: Float = player.map { Float(view.drawableSize.width / $0.pointsSize.width) } ?? Float(view.window?.backingScaleFactor ?? 2)
         let track = feed.update(deltaTime: dt, heard: heard, pixelsPerPoint: CGFloat(ppp), resolution: view.drawableSize)
         upload(track)
+        let tTrack = CACurrentMediaTime()
         fillFrame(size: view.drawableSize, deltaTime: dt, heard: heard, track: track, player: pf, pixelsPerPoint: ppp)
+        let tFill = CACurrentMediaTime()
         if debugLog {
             debugClock += dt
             if debugClock > 1 {
@@ -349,6 +372,53 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             }
         }
 
+        runBenchmarkIfAsked(view)
+        calibrateIfNeeded(view)
+        guard encode(into: commands, display: display) else { return }
+
+        commands.addCompletedHandler { [weak self] cb in
+            let t = cb.gpuEndTime - cb.gpuStartTime
+            let failed = cb.status == .error
+            let error = cb.error as NSError?
+            Task { @MainActor [weak self] in self?.frameFinished(gpuTime: t, failed: failed, error: error) }
+        }
+        healthClock += dt
+        if healthClock > 0.25 {
+            healthClock = 0
+            var info = String(format: "%.0f × %.0f px · %d fps · scale %.2f", view.drawableSize.width, view.drawableSize.height,
+                              governor.fps, manifestScale * governor.scaleFactor)
+            if let base = governor.baseCost { info += String(format: " · %.1f ms bei vollem Takt", base * 1000) }
+            onHealth?(governor.health, (governor.baseCost ?? governor.gpuAverage) * 1000, info)
+        }
+        commands.present(drawable)
+        commands.commit()
+        frameIndex &+= 1
+        if profiling {
+            let tEnd = CACurrentMediaTime()
+            let gap = tEnd - profLast
+            profLast = tEnd
+            profWorst = max(profWorst, gap)
+            if gap > 0.025 { profLate += 1 }
+            let parts = [tAudio - tStart, tPlayer - tAudio, tTrack - tPlayer, tFill - tTrack, tEnd - tFill, tEnd - tStart]
+            for i in 0..<6 { profSums[i] += parts[i] }
+            profFrames += 1
+            if tEnd - profStart > 2 {
+                let n = Double(profFrames), span = tEnd - profStart
+                fputs(String(format: "profile: %.0f fps | cpu ms: audio %.2f player %.2f track %.2f frame %.2f encode %.2f total %.2f | gpu %.2f ms | worst gap %.0f ms, %d late | %dx%d\n",
+                             n / span, profSums[0] / n * 1000, profSums[1] / n * 1000, profSums[2] / n * 1000, profSums[3] / n * 1000,
+                             profSums[4] / n * 1000, profSums[5] / n * 1000, governor.gpuAverage * 1000, profWorst * 1000, profLate, width, height), stderr)
+                profSums = [Double](repeating: 0, count: 6)
+                profFrames = 0
+                profStart = tEnd
+                profWorst = 0
+                profLate = 0
+            }
+        }
+    }
+
+    /// The state pass, the shader's own pass and, for a shader that reads its last frame, the copy to the screen.
+    private func encode(into commands: MTLCommandBuffer, display: MTLRenderPassDescriptor) -> Bool {
+        guard let pipeline else { return false }
         // The state pass first: chromaUpdate for each of the 16 slots, reading last frame's state.
         if usesState, let statePipeline {
             if states.count != 2 { makeStates() }
@@ -376,7 +446,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             pass.colorAttachments[0].loadAction = .dontCare
             pass.colorAttachments[0].storeAction = .store
         }
-        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
         encoder.setRenderPipelineState(pipeline)
         let previous = usesPrevious ? targets[1 - current] : blankPrevious
         bind(encoder, previous: previous, state: usesState && states.count == 2 ? states[stateIndex] : blankState)
@@ -392,22 +462,81 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             current = 1 - current
         }
 
-        commands.addCompletedHandler { [weak self] cb in
-            let t = cb.gpuEndTime - cb.gpuStartTime
-            let failed = cb.status == .error
-            let error = cb.error as NSError?
-            Task { @MainActor [weak self] in self?.frameFinished(gpuTime: t, failed: failed, error: error) }
+        return true
+    }
+
+    // MARK: benchmark
+
+    private var benchStarted = false
+    private var calibrating = false
+
+    /// Draws frames back to back off screen, waiting for each, and returns every frame's GPU time (seconds) after
+    /// `skip` warm-up frames. Stops after `maxFrames` frames or `timeLimit` seconds. Frame-rate limits make the GPU slow
+    /// down, so this is the only way to see what a frame costs at full clock speed.
+    private func measureFullClock(size: CGSize, maxFrames: Int, skip: Int, timeLimit: Double) -> [Double] {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: displayFormat, width: Int(size.width), height: Int(size.height), mipmapped: false)
+        d.usage = [.renderTarget]
+        d.storageMode = .private
+        guard let target = device.makeTexture(descriptor: d) else { return [] }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        var times: [Double] = []
+        let dt: Float = 1.0 / 60
+        let started = CACurrentMediaTime()
+        for i in 0..<maxFrames {
+            time += dt
+            let heard = audio.update(deltaTime: dt)
+            motionTime += dt * heard.motionRate
+            updateSound(spectrum: heard.spectrum, wave: heard.wave)
+            let pf = player?.frameData(now: CACurrentMediaTime(), deltaTime: dt) ?? PlayerFrame()
+            let ppp: Float = player.map { Float(size.width / $0.pointsSize.width) } ?? 2
+            let track = feed.update(deltaTime: dt, heard: heard, pixelsPerPoint: CGFloat(ppp), resolution: size)
+            upload(track)
+            fillFrame(size: size, deltaTime: dt, heard: heard, track: track, player: pf, pixelsPerPoint: ppp)
+            guard let cb = queue.makeCommandBuffer(), encode(into: cb, display: pass) else { break }
+            cb.commit()
+            cb.waitUntilCompleted()
+            if cb.status == .error {
+                governor.fault(cb.error as NSError?)
+                stopShader()
+                return []
+            }
+            if i >= skip { times.append(cb.gpuEndTime - cb.gpuStartTime) }
+            frameIndex &+= 1
+            if CACurrentMediaTime() - started > timeLimit { break }
         }
-        healthClock += dt
-        if healthClock > 0.25 {
-            healthClock = 0
-            let info = String(format: "%.0f × %.0f px · %d fps · scale %.2f", view.drawableSize.width, view.drawableSize.height,
-                              governor.fps, manifestScale * governor.scaleFactor)
-            onHealth?(governor.health, governor.gpuAverage * 1000, info)
+        return times
+    }
+
+    /// Times a short burst once the shader has warmed up, so the governor decides by what a frame really costs.
+    private func calibrateIfNeeded(_ view: MTKView) {
+        guard governor.baseCost == nil, !calibrating, frameIndex > 45, !governor.health.isStopped else { return }
+        calibrating = true
+        defer { calibrating = false }
+        var times = measureFullClock(size: view.drawableSize, maxFrames: 26, skip: 6, timeLimit: 0.35)
+        guard !times.isEmpty else {
+            governor.calibrated(cost: governor.gpuAverage)   // nothing could be timed: fall back to the live number
+            return
         }
-        commands.present(drawable)
-        commands.commit()
-        frameIndex &+= 1
+        times.sort()
+        governor.calibrated(cost: times[times.count / 2])
+    }
+
+    /// CHROMA_BENCH=<frames>: draws that many frames back to back off screen and prints the mean GPU time of one
+    /// frame at full clock speed, then quits.
+    private func runBenchmarkIfAsked(_ view: MTKView) {
+        guard !benchStarted, frameIndex > 45, let text = ProcessInfo.processInfo.environment["CHROMA_BENCH"],
+              let frames = Int(text), frames > 40 else { return }
+        benchStarted = true
+        var times = measureFullClock(size: view.drawableSize, maxFrames: frames, skip: 40, timeLimit: 60)
+        times.sort()
+        let mean = times.reduce(0, +) / Double(max(times.count, 1))
+        fputs(String(format: "bench: mean %.3f ms  median %.3f ms  best %.3f ms  (%d frames, %.0fx%.0f px)\n",
+                     mean * 1000, (times.isEmpty ? 0 : times[times.count / 2]) * 1000, (times.first ?? 0) * 1000, times.count,
+                     view.drawableSize.width, view.drawableSize.height), stderr)
+        exit(0)
     }
 
     private func upload(_ t: TrackFeed.Frame) {
