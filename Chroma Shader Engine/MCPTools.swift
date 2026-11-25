@@ -14,6 +14,7 @@ enum MCPTools {
     Start with get_reference if you do not know the contract, read_shader to see a shader, then edit_shader (a precise \
     replacement) or write_shader (whole files). The reply to every change has a "Check:" line with compile errors \
     (file, line, column). capture_preview shows what the shader looks like; get_status and measure_cost_map show its cost.
+    Note: the documentation below describes the whole Chroma contract. This app does not support the newest uses yet (disc, logo, photo, mips, phase): a manifest that lists one is rejected, so do not use them here.
     """
 
     // MARK: definitions
