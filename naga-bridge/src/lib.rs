@@ -2,6 +2,7 @@
 
 pub mod compile;
 pub mod libs;
+pub mod spvcross;
 
 use std::ffi::{c_char, CStr, CString};
 use std::ptr;
@@ -18,6 +19,9 @@ pub struct ChromaCompileResult {
     pub state_name: *mut c_char,
     /// Error message, NULL on success.
     pub error: *mut c_char,
+    /// With SPIRV-Cross, the vertex and the state function's sources (NULL: they are in `msl`).
+    pub vertex_msl: *mut c_char,
+    pub state_msl: *mut c_char,
     /// 1-based line and column of the error in the user's source; 0 when unknown.
     pub error_line: u32,
     pub error_column: u32,
@@ -47,6 +51,8 @@ fn parse_config(text: &str) -> Result<compile::Config, String> {
             ["use", "params32"] => config.params32 = true,
             ["use", "lyrics"] => config.lyrics = true,
             ["label", id] => config.labels.push(id.to_string()),
+            ["converter", "spirvcross"] => config.converter = compile::Converter::SpirvCross,
+            ["converter", _] => {}
             ["use", _] => {}
             _ => return Err(format!("bad config line `{line}`")),
         }
@@ -67,6 +73,8 @@ pub unsafe extern "C" fn chroma_compile(source: *const c_char, config: *const c_
         fragment_name: ptr::null_mut(),
         state_name: ptr::null_mut(),
         error: ptr::null_mut(),
+        vertex_msl: ptr::null_mut(),
+        state_msl: ptr::null_mut(),
         error_line: 0,
         error_column: 0,
     };
@@ -89,6 +97,8 @@ pub unsafe extern "C" fn chroma_compile(source: *const c_char, config: *const c_
                 result.vertex_name = cstring(c.vs_name);
                 result.fragment_name = cstring(c.fs_name);
                 result.state_name = c.state_name.map(cstring).unwrap_or(ptr::null_mut());
+                result.vertex_msl = c.vs_msl.map(cstring).unwrap_or(ptr::null_mut());
+                result.state_msl = c.state_msl.map(cstring).unwrap_or(ptr::null_mut());
             }
             Err(e) => {
                 result.error = cstring(e.message);
@@ -108,7 +118,7 @@ pub unsafe extern "C" fn chroma_compile_free(result: *mut ChromaCompileResult) {
         return;
     }
     let r = Box::from_raw(result);
-    for p in [r.msl, r.vertex_name, r.fragment_name, r.state_name, r.error] {
+    for p in [r.msl, r.vertex_name, r.fragment_name, r.state_name, r.error, r.vertex_msl, r.state_msl] {
         if !p.is_null() {
             drop(CString::from_raw(p));
         }

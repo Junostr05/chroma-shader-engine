@@ -8,7 +8,9 @@ struct AgentsView: View {
     @AppStorage(MCPService.enabledKey) private var enabled = false
 
     private var claudeCommand: String {
-        "claude mcp add --transport http chroma \(mcp.endpoint) --header \"Authorization: Bearer \(mcp.token)\""
+        // Over stdio through the shim: it reads the port and the key from the app's folder each time, so a changed port or a renewed
+        // key never breaks it. (--scope user: every project and session gets it; the older entries are replaced.)
+        "claude mcp remove chroma -s local 2>/dev/null; claude mcp remove chroma -s user 2>/dev/null; claude mcp add -s user chroma -- python3 \"\(MCPService.shimURL.path)\""
     }
     private var codexCommand: String { "codex mcp add chroma -- python3 \"\(MCPService.shimURL.path)\"" }
 
@@ -35,7 +37,7 @@ struct AgentsView: View {
                         command(tr("Codex (and Claude Desktop over stdio)", "Codex (und Claude Desktop über stdio)"), codexCommand)
                         HStack {
                             Button(tr("Renew Key", "Schlüssel erneuern")) { mcp.renewToken() }
-                            Text(tr("The commands above then have to be set up again.", "Danach müssen die Befehle oben neu eingerichtet werden."))
+                            Text(tr("Nothing to set up again: the commands above read the key from the app.", "Nichts neu einzurichten: die Befehle oben lesen den Schlüssel aus der App."))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }

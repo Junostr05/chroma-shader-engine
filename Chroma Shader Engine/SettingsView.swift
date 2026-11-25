@@ -77,8 +77,8 @@ private struct InfoPane: View {
             } header: {
                 Text(tr("WGSL → MSL converter", "WGSL → MSL-Übersetzer"))
             } footer: {
-                Text(tr("The layer that turns a shader's WGSL into Metal. naga is the default. The others are listed for comparison and cannot be chosen until they are built in.",
-                        "Die Schicht, die das WGSL eines Shaders in Metal umwandelt. naga ist der Standard. Die anderen stehen zum Vergleich da und sind erst wählbar, wenn sie eingebaut sind."))
+                Text(tr("The layer that turns a shader's WGSL into Metal. naga is the default. Tint is listed but not built in yet; the rest can be chosen. The choice applies the next time a shader is compiled.",
+                        "Die Schicht, die das WGSL eines Shaders in Metal umwandelt. naga ist der Standard. Tint steht nur zur Ansicht da, die anderen sind wählbar. Die Wahl gilt beim nächsten Kompilieren eines Shaders."))
             }
             Section(tr("Program", "Programm")) {
                 LabeledContent(tr("Version", "Version"), value: version)

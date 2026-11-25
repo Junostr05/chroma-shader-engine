@@ -34,6 +34,8 @@ pub struct Config {
     pub lyrics: bool,
     /// The manifest's texts, in order: `labels.<id>` is the slot.
     pub labels: Vec<String>,
+    /// Which converter writes the MSL.
+    pub converter: Converter,
 }
 
 #[derive(Debug, Clone)]
@@ -50,9 +52,19 @@ impl CompileError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Converter {
+    #[default]
+    Naga,
+    SpirvCross,
+}
+
 #[derive(Debug)]
 pub struct Compiled {
     pub msl: String,
+    /// With SPIRV-Cross each entry point is its own source: the vertex function's, and the state pass'.
+    pub vs_msl: Option<String>,
+    pub state_msl: Option<String>,
     pub vs_name: String,
     pub fs_name: String,
     pub state_name: Option<String>,
@@ -633,6 +645,19 @@ pub fn compile(user: &str, config: &Config) -> Result<Compiled, CompileError> {
             CompileError::new(e.as_inner().to_string(), l, c)
         })?;
 
+    if config.converter == Converter::SpirvCross {
+        let one = |name: &str, stage: naga::ShaderStage| crate::spvcross::entry_to_msl(&module, &info, name, stage)
+            .map_err(|m| CompileError::new(m, 0, 0));
+        return Ok(Compiled {
+            msl: one(FS_NAME, naga::ShaderStage::Fragment)?,
+            vs_msl: Some(one(VS_NAME, naga::ShaderStage::Vertex)?),
+            state_msl: if state { Some(one(STATE_NAME, naga::ShaderStage::Fragment)?) } else { None },
+            vs_name: VS_NAME.to_string(),
+            fs_name: FS_NAME.to_string(),
+            state_name: if state { Some(STATE_NAME.to_string()) } else { None },
+        });
+    }
+
     let mut options = msl::Options::default();
     options.lang_version = (3, 0);
     options.fake_missing_bindings = false;
@@ -671,6 +696,8 @@ pub fn compile(user: &str, config: &Config) -> Result<Compiled, CompileError> {
         fs_name: name_of(FS_NAME)?,
         state_name: if state { Some(name_of(STATE_NAME)?) } else { None },
         msl: msl_src,
+        vs_msl: None,
+        state_msl: None,
     })
 }
 
@@ -771,7 +798,7 @@ mod tests {
     }
 
     fn with(libs: &[&str], state: bool) -> Config {
-        Config { params: vec![], libs: libs.iter().map(|s| s.to_string()).collect(), state, params32: false, lyrics: false, labels: vec![] }
+        Config { params: vec![], libs: libs.iter().map(|s| s.to_string()).collect(), state, params32: false, lyrics: false, labels: vec![], converter: Converter::Naga }
     }
 
     #[test]
@@ -935,5 +962,25 @@ mod tests {
         assert_eq!(off("time"), 20);
         assert_eq!(off("color0"), 128);
         assert_eq!(off("elementRects"), 2224);
+    }
+}
+
+#[cfg(test)]
+mod spirv_cross_tests {
+    use super::*;
+
+    #[test]
+    fn spirv_cross_writes_separate_sources() {
+        let config = Config { converter: Converter::SpirvCross, state: true, ..Default::default() };
+        let src = "fn chroma(uv: vec2f) -> vec4f { return vec4f(uv, textureSampleLevel(chromaCoverTexture, chromaSampler, uv, 2.0).r * frame.level, 1.0); }
+                   fn chromaUpdate(slot: u32, old: vec4f) -> vec4f { return old + vec4f(frame.deltaTime); }";
+        let c = compile(src, &config).unwrap();
+        let vs = c.vs_msl.unwrap();
+        assert!(vs.contains(&c.vs_name) && c.msl.contains(&c.fs_name));
+        assert!(c.state_msl.unwrap().contains("chroma_state_fs"));
+        if let Ok(dir) = std::env::var("CHROMA_DUMP") {
+            std::fs::write(format!("{dir}/fs.metal"), &c.msl).unwrap();
+            std::fs::write(format!("{dir}/vs.metal"), &vs).unwrap();
+        }
     }
 }

@@ -69,6 +69,7 @@ struct ShaderManifest {
         if usesParams32 { lines.append("use|params32") }
         if uses.contains("lyrics") { lines.append("use|lyrics") }
         lines += texts.map { "label|\($0.id)" }
+        if ShaderConverter.current == .spirvCross { lines.append("converter|spirvcross") }
         return lines.joined(separator: "\n")
     }
 

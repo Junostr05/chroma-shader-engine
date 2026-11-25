@@ -118,6 +118,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         let s = MTLSamplerDescriptor()
         s.minFilter = .linear
         s.magFilter = .linear
+        s.mipFilter = .linear
         s.sAddressMode = .clampToEdge
         s.tAddressMode = .clampToEdge
         guard let sampler = device.makeSamplerState(descriptor: s) else { return nil }
@@ -232,15 +233,18 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
                 }
             }
             let library = try device.makeLibrary(source: String(cString: msl), options: options)
+            // SPIRV-Cross writes each entry point as its own source.
+            let vsLibrary = try r.vertex_msl.map { try device.makeLibrary(source: String(cString: $0), options: options) } ?? library
+            let stateLibrary = try r.state_msl.map { try device.makeLibrary(source: String(cString: $0), options: options) } ?? library
             let d = MTLRenderPipelineDescriptor()
-            d.vertexFunction = library.makeFunction(name: String(cString: vs))
+            d.vertexFunction = vsLibrary.makeFunction(name: String(cString: vs))
             d.fragmentFunction = library.makeFunction(name: String(cString: fs))
             d.colorAttachments[0].pixelFormat = wantsPrevious ? .rgba16Float : displayFormat
             let built = try device.makeRenderPipelineState(descriptor: d)
             if let stateName = r.state_name {
                 let sd = MTLRenderPipelineDescriptor()
-                sd.vertexFunction = library.makeFunction(name: String(cString: vs))
-                sd.fragmentFunction = library.makeFunction(name: String(cString: stateName))
+                sd.vertexFunction = vsLibrary.makeFunction(name: String(cString: vs))
+                sd.fragmentFunction = stateLibrary.makeFunction(name: String(cString: stateName))
                 sd.colorAttachments[0].pixelFormat = .rgba32Float
                 newStatePipeline = try device.makeRenderPipelineState(descriptor: sd)
             }

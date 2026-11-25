@@ -37,12 +37,16 @@ nonisolated final class LoopbackHTTPServer: @unchecked Sendable {
             }
             l.newConnectionHandler = { [weak self] connection in self?.serve(connection, handler: handler) }
             l.start(queue: queue)
-            _ = ready.wait(timeout: .now() + 1)
+            _ = ready.wait(timeout: .now() + 3)
             if case .ready = state.value {
                 listener = l
                 return port
             }
+            // Not ready (yet): give the port back for certain before trying the next one, so no stray listener stays behind.
+            let closed = DispatchSemaphore(value: 0)
+            l.stateUpdateHandler = { s in if case .cancelled = s { closed.signal() } }
             l.cancel()
+            _ = closed.wait(timeout: .now() + 1)
         }
         return nil
     }

@@ -13,6 +13,8 @@ typedef struct ChromaCompileResult {
     char *fragment_name;  // fragment entry point name in the MSL
     char *state_name;     // the state pass' fragment entry point, NULL without "state"
     char *error;          // error message, NULL on success
+    char *vertex_msl;     // SPIRV-Cross only: the vertex function's own source (else NULL, it is in msl)
+    char *state_msl;      // SPIRV-Cross only: the state function's own source
     uint32_t error_line;  // 1-based line in the user's source, 0 unknown
     uint32_t error_column;
 } ChromaCompileResult;
