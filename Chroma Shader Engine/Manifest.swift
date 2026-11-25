@@ -10,7 +10,7 @@ struct ShaderManifest {
     static let maxBytes = 16384
     static let knownUses: Set<String> = [
         "clip", "tilt", "previous", "text", "lyrics", "device", "params32", "touch", "layout", "state", "smooth",
-        "texts", "choice",
+        "texts", "choice", "disc", "logo", "photo", "mips", "phase",
     ]
     static let knownLibs: Set<String> = ["hash", "noise", "sdf", "color", "ease", "digits"]
     static let textPlaceholders: Set<String> = [

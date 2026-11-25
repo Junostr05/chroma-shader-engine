@@ -72,6 +72,14 @@ struct ChromaFrame {
     labelRects: array<vec4f, 8>,
     labelSizes: array<vec4f, 8>,
     labelChars: array<vec4f, 2>,
+    discReady: f32,
+    discReal: f32,
+    logoReady: f32,
+    logoAspect: f32,
+    logoReal: f32,
+    photoReady: f32,
+    beatPhase: f32,
+    beatConfidence: f32,
 }
 
 @group(0) @binding(0) var<uniform> frame: ChromaFrame;
@@ -90,6 +98,15 @@ struct ChromaFrame {
 // each character ends (r32float, one row per text).
 @group(0) @binding(9) var chromaLabelsTexture: texture_2d<f32>;
 @group(0) @binding(10) var chromaLabelMetaTexture: texture_2d<f32>;
+
+// The playing album's CD from above, 512 x 512: its print (premultiplied) and what it is made of (r bare metal,
+// g roughness, b clear plastic).
+@group(0) @binding(11) var chromaDiscTexture: texture_2d<f32>;
+@group(0) @binding(12) var chromaDiscMaterialTexture: texture_2d<f32>;
+// The artist's mark in a 1024 x 128 box (white, premultiplied; as wide as its aspect needs), and the artist's photo
+// (512 x 512 with mipmaps).
+@group(0) @binding(13) var chromaLogoTexture: texture_2d<f32>;
+@group(0) @binding(14) var chromaPhotoTexture: texture_2d<f32>;
 
 const CHROMA_STATE_SLOTS: u32 = 16u;
 
@@ -157,6 +174,48 @@ fn chromaWave(x: f32) -> f32 {
 
 fn chromaCover(uv: vec2f) -> vec4f {
     return textureSampleLevel(chromaCoverTexture, chromaSampler, vec2f(uv.x, 1.0 - uv.y), 0.0);
+}
+
+// The cover blurred: the sharp cover at blur 0, the whole cover as one colour at 1 (its mipmap levels 0..8).
+fn chromaCoverBlur(uv: vec2f, blur: f32) -> vec4f {
+    return textureSampleLevel(chromaCoverTexture, chromaSampler, vec2f(uv.x, 1.0 - uv.y), clamp(blur, 0.0, 1.0) * 8.0);
+}
+
+fn chromaPhoto(uv: vec2f) -> vec4f {
+    return textureSampleLevel(chromaPhotoTexture, chromaSampler, vec2f(uv.x, 1.0 - uv.y), 0.0);
+}
+
+// The photo out of focus (its mipmap levels 0..9).
+fn chromaPhotoBlur(uv: vec2f, blur: f32) -> vec4f {
+    return textureSampleLevel(chromaPhotoTexture, chromaSampler, vec2f(uv.x, 1.0 - uv.y), clamp(blur, 0.0, 1.0) * 9.0);
+}
+
+// The disc's print and material over the disc's square (0 outside it).
+fn chromaDisc(uv: vec2f) -> vec4f {
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) { return vec4f(0.0); }
+    return textureSampleLevel(chromaDiscTexture, chromaSampler, vec2f(uv.x, 1.0 - uv.y), 0.0);
+}
+
+fn chromaDiscMaterial(uv: vec2f) -> vec3f {
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) { return vec3f(0.0); }
+    return textureSampleLevel(chromaDiscMaterialTexture, chromaSampler, vec2f(uv.x, 1.0 - uv.y), 0.0).rgb;
+}
+
+// The artist's mark at p in its own box: x from 0 to frame.logoAspect, y from 0 (bottom) to 1 (top). Premultiplied.
+fn chromaLogo(p: vec2f) -> vec4f {
+    let aspect = frame.logoAspect;
+    if (aspect <= 0.0 || p.x < 0.0 || p.y < 0.0 || p.x > aspect || p.y > 1.0) { return vec4f(0.0); }
+    return textureSampleLevel(chromaLogoTexture, chromaSampler, vec2f(p.x * 128.0 / 1024.0, 1.0 - p.y), 0.0);
+}
+
+// The mark as large as fits rect (x, y bottom left, width, height in uv), centred, never stretched.
+fn chromaLogoFit(uv: vec2f, rect: vec4f) -> vec4f {
+    let aspect = max(frame.logoAspect, 0.0001);
+    let box = rect.zw * frame.resolution;
+    let s = max(min(box.x / aspect, box.y), 0.0001);
+    let size = vec2f(aspect * s, s);
+    let local = (uv - rect.xy) * frame.resolution - (box - size) * 0.5;
+    return chromaLogo(local / s);
 }
 
 fn chromaClip(uv: vec2f) -> vec4f {

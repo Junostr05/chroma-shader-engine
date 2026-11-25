@@ -24,18 +24,50 @@ final class TrackFeed {
         var labelRects = [SIMD4<Float>](repeating: .zero, count: 8)
         var labelSizes = [SIMD4<Float>](repeating: .zero, count: 8)
         var labelChars = [SIMD4<Float>](repeating: .zero, count: 2)
+        var logoReady: Float = 0
+        var logoAspect: Float = 1
         // Textures that changed this frame.
         var coverPixels: [UInt8]?           // 256 x 256
         var textPixels: [UInt8]?            // 512 x 192
         var lyricsPixels: [UInt8]?          // 2048 x 256
         var labelAtlas: [UInt8]?            // 2048 x 512
         var labelMeta: [Float]?             // 256 x 8
+        var logoPixels: [UInt8]?            // 1024 x 128
     }
 
     static let textSize = (width: 512, rowHeight: 64, rows: 3)
     static let lyricsSize = (width: 2048, rowHeight: 64, rows: 4)
     static let atlasSize = (width: 2048, height: 512)
+
     static let metaWidth = 256
+    static let logoSize = (width: 1024, height: 128)
+    static let discSize = 512
+
+    /// A record drawn in code (the app has no disc art of its own): grooves with a sheen, and a matching material map
+    /// (red: groove, green: sheen, blue: the label area). BGRA, transparent outside the record.
+    static let discPixels: (colour: [UInt8], material: [UInt8]) = {
+        let n = discSize
+        var c = [UInt8](repeating: 0, count: n * n * 4), m = c
+        for y in 0..<n {
+            for x in 0..<n {
+                let dx = (Float(x) + 0.5) / Float(n) * 2 - 1, dy = (Float(y) + 0.5) / Float(n) * 2 - 1
+                let r = (dx * dx + dy * dy).squareRoot()
+                guard r <= 1 else { continue }
+                let angle = atan2(dy, dx)
+                let groove = 0.5 + 0.5 * sin(r * 520)
+                let sheen = max(0, cos(angle * 2 - 0.6)) * (0.35 + 0.65 * groove)
+                let label: Float = r < 0.36 ? 1 : 0
+                let base: Float = label > 0 ? 0.16 : 0.045 + 0.02 * groove + 0.07 * sheen * sheen
+                let hole: Float = r < 0.03 ? 0 : 1
+                let i = (y * n + x) * 4
+                let v = UInt8(min(max(base, 0), 1) * 255)
+                c[i] = v; c[i + 1] = v; c[i + 2] = v; c[i + 3] = UInt8(255 * hole)
+                m[i] = UInt8(groove * 255); m[i + 1] = UInt8(min(sheen, 1) * 255); m[i + 2] = UInt8(label * 255); m[i + 3] = 255
+            }
+        }
+        return (c, m)
+    }()
+
     private static let keyNames = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"]
 
     let nowPlaying = NowPlayingService()
@@ -43,6 +75,8 @@ final class TrackFeed {
 
     private var usesText = false
     private var usesLyrics = false
+    private var usesLogo = false
+    private var logoDirty = true
     private var texts: [ShaderManifest.Text] = []
 
     private var out = Frame()
@@ -60,6 +94,8 @@ final class TrackFeed {
     /// Called when a shader is loaded: what it uses decides what is worked out.
     func configure(manifest: ShaderManifest) {
         usesText = manifest.uses.contains("text")
+        usesLogo = manifest.uses.contains("logo")
+        logoDirty = true
         usesLyrics = manifest.uses.contains("lyrics")
         texts = manifest.uses.contains("texts") ? manifest.texts : []
         textDirty = true
@@ -85,13 +121,14 @@ final class TrackFeed {
 
     func update(deltaTime dt: Float, heard: AudioFeatures, pixelsPerPoint: CGFloat, resolution: CGSize) -> Frame {
         nowPlaying.start()
-        out.coverPixels = nil; out.textPixels = nil; out.lyricsPixels = nil; out.labelAtlas = nil; out.labelMeta = nil
+        out.coverPixels = nil; out.textPixels = nil; out.lyricsPixels = nil; out.labelAtlas = nil; out.labelMeta = nil; out.logoPixels = nil
 
         if nowPlaying.trackVersion != seenTrackVersion {
             seenTrackVersion = nowPlaying.trackVersion
             trackChangedAt = Date()
             out.trackSeed = nowPlaying.track.map { Self.seed($0.id) } ?? 0.5
             textDirty = true
+            logoDirty = true
             lyricsIndex = Int.min
             if usesLyrics { startLyrics() }
         }
@@ -111,6 +148,7 @@ final class TrackFeed {
         out.sinceTrackChange = Float(Date().timeIntervalSince(trackChangedAt))
 
         if usesText && textDirty { renderTextRows() }
+        if usesLogo && logoDirty { renderLogo() }
         if usesLyrics { updateLyrics(position: position, duration: duration) }
         if !texts.isEmpty {
             labelClock += dt
@@ -145,7 +183,27 @@ final class TrackFeed {
         out.textReady = t == nil ? 0 : 1
     }
 
+
+    // MARK: logo
+
+    /// No logo source exists, so the artist's name stands in for it: white letters on a transparent strip.
+    private func renderLogo() {
+        logoDirty = false
+        let artist = nowPlaying.track?.artist ?? ""
+        let font = TextRaster.font("system", size: 84, weight: "bold")
+        guard !artist.isEmpty,
+              let rows = TextRaster.rows([artist], font: font, rowHeight: Self.logoSize.height, width: Self.logoSize.width) else {
+            out.logoReady = 0
+            out.logoPixels = [UInt8](repeating: 0, count: Self.logoSize.width * Self.logoSize.height * 4)
+            return
+        }
+        out.logoPixels = rows.pixels
+        out.logoAspect = Float(max(rows.widths[0], 1) / CGFloat(Self.logoSize.height))
+        out.logoReady = 1
+    }
+
     // MARK: lyrics
+
 
     private func updateLyrics(position: Double, duration: Double) {
         let lines = lyrics.lines

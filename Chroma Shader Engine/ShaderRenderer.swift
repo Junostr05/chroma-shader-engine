@@ -32,6 +32,10 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     private let labelsTexture: MTLTexture       // 2048 x 512: the manifest's texts
     private let labelMetaTexture: MTLTexture    // 256 x 8, r32float: where each character ends
     private let blankState: MTLTexture
+    private let discTexture: MTLTexture         // 512 x 512, a record drawn in code
+    private let discMaterialTexture: MTLTexture
+    private let logoTexture: MTLTexture         // 1024 x 128: the artist's name
+    private let photoTexture: MTLTexture        // 512 x 512 with mips (grey: the app has no photo source)
 
     // "previous": the shader draws into one of two float targets, reading the other, and the result is copied out.
     private var usesPrevious = false
@@ -136,7 +140,14 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             return t
         }
         let coverSize = CoverAnalysis.size
-        guard let cover = sized(.bgra8Unorm, coverSize, coverSize),
+        func mipped(_ w: Int, _ h: Int) -> MTLTexture? {
+            device.makeTexture(descriptor: .texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: true))
+        }
+        guard let cover = mipped(coverSize, coverSize),
+              let disc = sized(.bgra8Unorm, TrackFeed.discSize, TrackFeed.discSize),
+              let discMaterial = sized(.bgra8Unorm, TrackFeed.discSize, TrackFeed.discSize),
+              let logo = blank(sized(.bgra8Unorm, TrackFeed.logoSize.width, TrackFeed.logoSize.height), bytesPerPixel: 4),
+              let photo = mipped(512, 512),
               let clip = solid(.bgra8Unorm, [0, 0, 0, 255]),
               let text = blank(sized(.bgra8Unorm, TrackFeed.textSize.width, TrackFeed.textSize.rowHeight * TrackFeed.textSize.rows), bytesPerPixel: 4),
               let sound = device.makeTexture(descriptor: soundDesc),
@@ -147,9 +158,18 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
               let state = solid(.rgba32Float, [UInt8](repeating: 0, count: 16)) else { return nil }
         coverTexture = cover; clipTexture = clip; textTexture = text
         soundTexture = sound; blankPrevious = previous; lyricsTexture = lyrics; blankState = state
+
         labelsTexture = labels; labelMetaTexture = meta
+        discTexture = disc; discMaterialTexture = discMaterial; logoTexture = logo; photoTexture = photo
+        let discSide = TrackFeed.discSize
+        disc.replace(region: MTLRegionMake2D(0, 0, discSide, discSide), mipmapLevel: 0, withBytes: TrackFeed.discPixels.colour, bytesPerRow: discSide * 4)
+        discMaterial.replace(region: MTLRegionMake2D(0, 0, discSide, discSide), mipmapLevel: 0, withBytes: TrackFeed.discPixels.material, bytesPerRow: discSide * 4)
+        var grey = [UInt8](repeating: 255, count: 512 * 512 * 4)
+        for i in stride(from: 0, to: grey.count, by: 4) { grey[i] = 46; grey[i + 1] = 40; grey[i + 2] = 40 }
+        photo.replace(region: MTLRegionMake2D(0, 0, 512, 512), mipmapLevel: 0, withBytes: grey, bytesPerRow: 512 * 4)
         cover.replace(region: MTLRegionMake2D(0, 0, coverSize, coverSize), mipmapLevel: 0, withBytes: TrackFeed.greyCover, bytesPerRow: coverSize * 4)
         super.init()
+        generateMips([coverTexture, photoTexture])
         blitPipeline = makeBlitPipeline()
         blitPipeline8 = makeBlitPipeline(format: .bgra8Unorm)
         view.delegate = self
@@ -293,8 +313,18 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentBytes(uniforms.storage, length: uniforms.size, index: 0)
         encoder.setFragmentSamplerState(sampler, index: 0)
         encoder.setFragmentTextures(
-            [coverTexture, clipTexture, textTexture, soundTexture, previous, lyricsTexture, state, labelsTexture, labelMetaTexture],
-            range: 0..<9)
+            [coverTexture, clipTexture, textTexture, soundTexture, previous, lyricsTexture, state, labelsTexture, labelMetaTexture,
+             discTexture, discMaterialTexture, logoTexture, photoTexture],
+            range: 0..<13)
+    }
+
+    /// Fills the lower levels of a texture (for a blurred cover or photo).
+    private func generateMips(_ textures: [MTLTexture]) {
+        guard let cb = queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() else { return }
+        for t in textures { blit.generateMipmaps(for: t) }
+        blit.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
     }
 
     /// 128 spectrum bands and 256 wave samples for the sound texture.
@@ -835,10 +865,11 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             texture.replace(region: MTLRegionMake2D(0, 0, texture.width, texture.height), mipmapLevel: 0,
                             withBytes: pixels, bytesPerRow: texture.width * 4)
         }
-        put(coverTexture, t.coverPixels)
+        if t.coverPixels != nil { put(coverTexture, t.coverPixels); generateMips([coverTexture]) }
         put(textTexture, t.textPixels)
         put(lyricsTexture, t.lyricsPixels)
         put(labelsTexture, t.labelAtlas)
+        put(logoTexture, t.logoPixels)
         if let meta = t.labelMeta {
             labelMetaTexture.replace(region: MTLRegionMake2D(0, 0, TrackFeed.metaWidth, 8), mipmapLevel: 0,
                                      withBytes: meta, bytesPerRow: TrackFeed.metaWidth * 4)
@@ -921,6 +952,15 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             u.set("sinceTouch", Float(10000))
             u.set("pinch", Float(1))
         }
+
+        u.set("discReady", Float(1))
+        u.set("discReal", Float(0))
+        u.set("logoReady", track.logoReady)
+        u.set("logoAspect", track.logoAspect)
+        u.set("logoReal", Float(0))
+        u.set("photoReady", Float(0))
+        u.set("beatPhase", heard.beatPhase)
+        u.set("beatConfidence", heard.beatConfidence)
         u.set("textReady", track.textReady)
         u.set("textAspect", floats: [track.textAspect.x, track.textAspect.y, track.textAspect.z, 0])
         easedLyricsReady += (track.lyricsReady - easedLyricsReady) * (1 - exp(-deltaTime / 0.13))

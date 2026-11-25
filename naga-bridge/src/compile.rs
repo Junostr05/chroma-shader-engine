@@ -432,6 +432,10 @@ const FRAME_USES: &[(&str, &[&str])] = &[
     ("smooth", &["tiltSmooth", "levelSmooth", "bassSmooth"]),
     ("clip", &["clipReady"]),
     ("text", &["textReady", "textAspect"]),
+    ("disc", &["discReady", "discReal"]),
+    ("logo", &["logoReady", "logoAspect", "logoReal"]),
+    ("photo", &["photoReady"]),
+    ("phase", &["beatPhase", "beatConfidence"]),
 ];
 
 const NAME_USES: &[(&str, &[&str], &[&str])] = &[
@@ -441,6 +445,10 @@ const NAME_USES: &[(&str, &[&str], &[&str])] = &[
     ("device", &["chromaSafeArea"], &[]),
     ("clip", &["chromaClip", "chromaArtwork"], &[]),
     ("text", &["chromaText"], &[]),
+    ("disc", &["chromaDisc", "chromaDiscMaterial", "chromaDiscTexture", "chromaDiscMaterialTexture"], &[]),
+    ("logo", &["chromaLogo", "chromaLogoFit", "chromaLogoTexture"], &[]),
+    ("photo", &["chromaPhoto", "chromaPhotoBlur", "chromaPhotoTexture"], &[]),
+    ("mips", &["chromaCoverBlur"], &[]),
     ("previous", &["chromaPrevious"], &[]),
     ("state", &["chromaUpdate"], &[]),
 ];
@@ -504,7 +512,7 @@ fn resource_map() -> msl::BindingMap {
     let rb = |binding| naga::ResourceBinding { group: 0, binding };
     m.insert(rb(0), bind(Some(0), None, None));
     m.insert(rb(1), bind(None, None, Some(0)));
-    for b in 2..=10u32 {
+    for b in 2..=14u32 {
         m.insert(rb(b), bind(None, Some((b - 2) as u8), None));
     }
     m
@@ -875,6 +883,23 @@ mod tests {
     }
 
     #[test]
+    fn disc_logo_photo_mips_and_phase() {
+        let src = "fn chroma(uv: vec2f) -> vec4f {
+            let d = chromaDisc(uv);
+            let m = chromaDiscMaterial(uv);
+            let l = chromaLogoFit(uv, vec4f(0.1, 0.7, 0.8, 0.2)) + chromaLogo(chromaPoint(uv));
+            let p = chromaPhoto(uv) + chromaPhotoBlur(uv, 0.5) + chromaCoverBlur(uv, frame.beatPhase);
+            return vec4f(d.rgb + m + l.rgb + p.rgb, frame.discReady + frame.discReal + frame.logoReady + frame.logoAspect
+                + frame.logoReal + frame.photoReady + frame.beatConfidence);
+        }";
+        compile_plain(src).unwrap();
+        let i = infer(src);
+        for u in ["disc", "logo", "photo", "mips", "phase"] {
+            assert!(i.uses.iter().any(|x| x == u), "{u} not inferred: {i:?}");
+        }
+    }
+
+    #[test]
     fn infers_what_a_shader_uses() {
         let i = infer(
             "var lyricLines = 1.0;
@@ -905,7 +930,7 @@ mod tests {
     #[test]
     fn frame_layout_is_known() {
         let (members, size) = frame_layout();
-        assert_eq!(size, 3552);
+        assert_eq!(size, 3584);
         let off = |n: &str| members.iter().find(|(m, _)| m == n).unwrap().1;
         assert_eq!(off("time"), 20);
         assert_eq!(off("color0"), 128);

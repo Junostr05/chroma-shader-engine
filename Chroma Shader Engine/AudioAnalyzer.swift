@@ -13,6 +13,8 @@ struct AudioFeatures {
     var beat: Float = 0             // 1 on a detected beat, fading out (x e^-5t)
     var beatCount: Float = 0
     var bpm: Float = 0              // 0 while unknown, else about 50...182
+    var beatPhase: Float = 0        // 0 on the beat, rising to 1 just before the next; 0 while the tempo is unknown
+    var beatConfidence: Float = 0   // how firmly beatPhase holds the song's beat
     var key = [Float](repeating: 0, count: 12)   // strength of each pitch class, C ... B
     var spectrum = [Float](repeating: 0, count: AudioAnalyzer.bandCount)
     var wave = [Float](repeating: 0, count: AudioAnalyzer.waveCount)
@@ -69,6 +71,10 @@ final class AudioAnalyzer {
     private var fluxHistory: [Float] = []          // about one second of flux values
     private var fluxPrev: Float = 0, fluxPrev2: Float = 0
     private var sinceBeat: Float = 10
+    // Beat phase: a clock that runs at the tempo and is nudged to every detected beat.
+    private var beatClock: Float = 0
+    private var phaseConfidence: Float = 0
+    private var phaseMisses = 0
     // Tempo: the onset strength sampled at 100 Hz, 10 seconds long.
     private static let onsetRate: Float = 100
     private var onsets = [Float](repeating: 0, count: 1024)
@@ -160,6 +166,8 @@ final class AudioAnalyzer {
         f.beat = exp(-5 * phase)
         f.beatCount = floor(testClock / period) + 1
         f.bpm = 120
+        f.beatPhase = phase / period
+        f.beatConfidence = 1
         f.bass = clamp01(0.25 + 0.65 * f.beat)
         f.mid = clamp01(0.4 + 0.15 * sin(testClock * 1.7))
         f.treble = clamp01(0.3 + 0.2 * sin(testClock * 5.3) * sin(testClock * 0.9))
@@ -350,13 +358,37 @@ final class AudioAnalyzer {
         vDSP_normalize(fluxHistory, 1, nil, 1, &mean, &deviation, vDSP_Length(fluxHistory.count))
         sinceBeat += dt
         let threshold = mean + 1.6 * deviation + 0.02
+        // The clock runs at the tempo between beats.
+        if features.bpm > 0 {
+            beatClock += dt * features.bpm / 60
+            beatClock -= beatClock.rounded(.down)
+        } else {
+            beatClock = 0
+            phaseConfidence = 0
+        }
         if fluxPrev > threshold && fluxPrev >= fluxPrev2 && fluxPrev >= flux && sinceBeat > 0.25 {
             features.beat = 1
             features.beatCount += 1
             sinceBeat = 0
+            if features.bpm > 0 {
+                // How far the detected beat is from where the clock said it would be (a share of a beat).
+                let error = beatClock < 0.5 ? beatClock : beatClock - 1
+                phaseConfidence += (max(1 - 2.2 * abs(error), 0) - phaseConfidence) * 0.25
+                if abs(error) < 0.35 {
+                    beatClock -= error * 0.3          // bends gently to stay on the beat
+                    beatClock -= beatClock.rounded(.down)
+                    phaseMisses = 0
+                } else {
+                    phaseMisses += 1
+                    if phaseMisses >= 3 { beatClock = 0; phaseMisses = 0 }   // the song's beat moved: jump to the new one
+                }
+            }
         } else {
             features.beat *= exp(-5 * dt)
+            if sinceBeat > 2 { phaseConfidence *= exp(-dt / 4) }
         }
+        features.beatPhase = features.bpm > 0 ? beatClock : 0
+        features.beatConfidence = features.bpm > 0 ? phaseConfidence : 0
         fluxPrev2 = fluxPrev
         fluxPrev = flux
 
