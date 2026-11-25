@@ -1,0 +1,183 @@
+import SwiftUI
+import AppKit
+import Metal
+
+/// Information, the agent connection and the Chroma documentation agents get.
+struct SettingsView: View {
+    let store: ShaderStore
+    let mcp: MCPService
+    @Binding var tab: Int
+    var close: () -> Void
+
+    private static var sections: [(title: String, icon: String)] {
+        [(tr("General", "Allgemein"), "gearshape"), (tr("Agents", "Agenten"), "point.3.connected.trianglepath.dotted"),
+         (tr("Documentation", "Dokumentation"), "doc.text")]
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                List(selection: Binding(get: { tab }, set: { tab = $0 ?? 0 })) {
+                    ForEach(Self.sections.indices, id: \.self) { i in
+                        Label(Self.sections[i].title, systemImage: Self.sections[i].icon).tag(i)
+                    }
+                }
+                .listStyle(.sidebar)
+                .frame(width: 190)
+                Divider()
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(Self.sections[tab].title)
+                        .font(.title2.bold())
+                        .padding([.top, .horizontal], 20)
+                        .padding(.bottom, 4)
+                    Group {
+                        switch tab {
+                        case 1: ScrollView { AgentsView(store: store, mcp: mcp) }
+                        case 2: DocsPane()
+                        default: InfoPane(store: store, mcp: mcp)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            Divider()
+            HStack { Spacer(); Button(tr("Done", "Fertig"), action: close).keyboardShortcut(.defaultAction) }.padding(12)
+        }
+        .frame(width: 780, height: 580)
+    }
+}
+
+private struct InfoPane: View {
+    let store: ShaderStore
+    let mcp: MCPService
+    @State private var converterTick = 0
+
+    private var version: String {
+        let i = Bundle.main.infoDictionary
+        return "\(i?["CFBundleShortVersionString"] as? String ?? "?") (\(i?["CFBundleVersion"] as? String ?? "?"))"
+    }
+
+    var body: some View {
+        Form {
+            Section(tr("Language", "Sprache")) {
+                @Bindable var lang = Lang.shared
+                Picker(tr("Language", "Sprache"), selection: Binding(get: { lang.code }, set: { Lang.shared.choose($0) })) {
+                    Text("English").tag("en")
+                    Text("Deutsch").tag("de")
+                }
+                .pickerStyle(.segmented)
+            }
+            Section {
+                ForEach(ShaderConverter.allCases) { converter in
+                    ConverterRow(converter: converter, selected: ShaderConverter.current == converter) {
+                        UserDefaults.standard.set(converter.rawValue, forKey: ShaderConverter.key)
+                        converterTick += 1
+                    }
+                }
+            } header: {
+                Text(tr("WGSL → MSL converter", "WGSL → MSL-Übersetzer"))
+            } footer: {
+                Text(tr("The layer that turns a shader's WGSL into Metal. naga is the default. The others are listed for comparison and cannot be chosen until they are built in.",
+                        "Die Schicht, die das WGSL eines Shaders in Metal umwandelt. naga ist der Standard. Die anderen stehen zum Vergleich da und sind erst wählbar, wenn sie eingebaut sind."))
+            }
+            Section(tr("Program", "Programm")) {
+                LabeledContent(tr("Version", "Version"), value: version)
+                LabeledContent(tr("Chroma contract", "Chroma-Vertrag"), value: "1")
+                LabeledContent(tr("WGSL translator", "WGSL-Übersetzer"), value: ShaderConverter.current.name)
+                LabeledContent(tr("Graphics", "Grafikkarte"), value: MTLCreateSystemDefaultDevice()?.name ?? tr("unknown", "unbekannt"))
+                LabeledContent("macOS", value: ProcessInfo.processInfo.operatingSystemVersionString)
+            }
+            Section(tr("Shaders", "Shader")) {
+                LabeledContent(tr("Folder", "Ordner")) {
+                    Text(store.library.root.path).font(.caption).textSelection(.enabled).lineLimit(2)
+                }
+                Button(tr("Show in Finder", "Im Finder zeigen")) { NSWorkspace.shared.activateFileViewerSelecting([store.library.root]) }
+                LabeledContent(tr("Shaders", "Shader"), value: "\(store.library.items.count)")
+            }
+            Section(tr("Agents", "Agenten")) {
+                LabeledContent(tr("Access", "Zugang"), value: mcp.isRunning ? tr("on, 127.0.0.1:\(String(mcp.port))", "an, 127.0.0.1:\(String(mcp.port))") : tr("off", "aus"))
+                LabeledContent(tr("Requests", "Anfragen"), value: "\(mcp.requestCount)")
+                LabeledContent(tr("Documentation", "Dokumentation"), value: ChromaDocs.isCustom ? tr("custom version", "eigene Fassung") : tr("built in", "eingebaut"))
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// The text agents receive as the Chroma documentation: replaceable by pasting a newer one.
+private struct DocsPane: View {
+    @State private var text = ChromaDocs.current
+    @State private var saved = ChromaDocs.current
+    @State private var info = ""
+
+    private var dirty: Bool { text != saved }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(tr("Every Claude or Codex session gets this text when it connects. When the documentation on the Chroma website changes, just paste the new version here.", "Diesen Text bekommt jede Claude- oder Codex-Sitzung beim Verbinden. Ändert sich die Dokumentation auf der Chroma-Seite, einfach die neue Fassung hier einfügen."))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $text)
+                .font(.system(.caption, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            HStack {
+                Button(tr("Paste from Clipboard", "Aus Zwischenablage einfügen")) {
+                    if let s = NSPasteboard.general.string(forType: .string), !s.isEmpty { text = s }
+                }
+                Button(tr("Reset to Built-in", "Auf Standard zurück")) {
+                    ChromaDocs.resetToBuiltIn()
+                    text = ChromaDocs.current; saved = text; info = tr("Built-in version restored.", "Eingebaute Fassung wiederhergestellt.")
+                }
+                .disabled(!ChromaDocs.isCustom && !dirty)
+                Spacer()
+                Text(info.isEmpty ? status : info).font(.caption).foregroundStyle(.secondary)
+                Button(tr("Save", "Sichern")) {
+                    ChromaDocs.save(text)
+                    text = ChromaDocs.current; saved = text
+                    info = tr("Saved. New sessions get this version; open ones can call get_reference.", "Gesichert. Neue Sitzungen bekommen diese Fassung; offene können get_reference aufrufen.")
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(!dirty)
+            }
+        }
+        .padding(16)
+        .onChange(of: text) { _, _ in info = "" }
+    }
+
+    private var status: String {
+        let kb = Double(text.utf8.count) / 1024
+        let when = ChromaDocs.updatedAt.map { tr(" · changed ", " · geändert ") + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
+        return String(format: "%@ · %.1f KB", ChromaDocs.isCustom ? tr("custom version", "eigene Fassung") : tr("built in", "eingebaut"), kb) + when + (dirty ? tr(" · unsaved", " · ungesichert") : "")
+    }
+}
+
+private struct ConverterRow: View {
+    let converter: ShaderConverter
+    let selected: Bool
+    let choose: () -> Void
+
+    var body: some View {
+        Button(action: choose) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(converter.isAvailable ? Color.accentColor : Color.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(converter.name).fontWeight(selected ? .semibold : .regular)
+                        if converter == ShaderConverter.standard {
+                            Text(tr("default", "Standard")).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(converter.detail).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!converter.isAvailable)
+        .opacity(converter.isAvailable ? 1 : 0.55)
+    }
+}

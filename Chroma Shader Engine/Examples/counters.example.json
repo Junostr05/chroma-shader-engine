@@ -1,0 +1,2 @@
+{ "contract": 1, "name": "Counters", "libs": ["digits", "sdf"],
+  "params": [ { "id": "ink", "label": "Ink", "type": "color", "default": "#7cf6c8" } ] }

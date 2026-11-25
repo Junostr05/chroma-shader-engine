@@ -1,3 +1,4 @@
+import ImageIO
 import MetalKit
 
 struct ShaderFailure: Equatable {
@@ -17,6 +18,8 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     private let sampler: MTLSamplerState
     private var pipeline: MTLRenderPipelineState?
     private var blitPipeline: MTLRenderPipelineState?
+    /// The same copy into 8-bit BGRA, for the video.
+    private var blitPipeline8: MTLRenderPipelineState?
     private let displayFormat: MTLPixelFormat
 
     // Textures in the order of the prelude's bindings 2...7 (the MSL texture slots 0...5).
@@ -73,6 +76,18 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     private var manifestScale = 0.6
     private var lastDelta = 1.0 / 60
     private var reportedHealth = ShaderHealth.ok
+
+    // What the analysis panel shows.
+    /// Called about four times a second.
+    var onStats: ((PerfStats) -> Void)?
+    private var gpuHistory: [Double] = []              // GPU time of the last frames, ms
+    private var statFrames = 0
+    private var fpsWindowStart = CACurrentMediaTime()
+    private var measuredFPS = 0.0
+    private var pipelineFormat = MTLPixelFormat.bgra8Unorm
+    /// True while the cost map is timed: normal drawing stops so the timing is not disturbed.
+    private var paused = false
+    private var costMapRunning = false
 
     // CHROMA_PROFILE=1 prints, every two seconds, where a frame's CPU time goes (milliseconds) and the GPU time.
     private let profiling = ProcessInfo.processInfo.environment["CHROMA_PROFILE"] != nil
@@ -136,11 +151,12 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         cover.replace(region: MTLRegionMake2D(0, 0, coverSize, coverSize), mipmapLevel: 0, withBytes: TrackFeed.greyCover, bytesPerRow: coverSize * 4)
         super.init()
         blitPipeline = makeBlitPipeline()
+        blitPipeline8 = makeBlitPipeline(format: .bgra8Unorm)
         view.delegate = self
         audio.start()
     }
 
-    private func makeBlitPipeline() -> MTLRenderPipelineState? {
+    private func makeBlitPipeline(format: MTLPixelFormat? = nil) -> MTLRenderPipelineState? {
         let source = """
         #include <metal_stdlib>
         using namespace metal;
@@ -160,7 +176,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         let d = MTLRenderPipelineDescriptor()
         d.vertexFunction = library.makeFunction(name: "copy_vs")
         d.fragmentFunction = library.makeFunction(name: "copy_fs")
-        d.colorAttachments[0].pixelFormat = displayFormat
+        d.colorAttachments[0].pixelFormat = format ?? displayFormat
         return try? device.makeRenderPipelineState(descriptor: d)
     }
 
@@ -209,6 +225,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
                 newStatePipeline = try device.makeRenderPipelineState(descriptor: sd)
             }
             pipeline = built
+            pipelineFormat = d.colorAttachments[0].pixelFormat
         } catch {
             return ShaderFailure(message: "Metal: \(error.localizedDescription)", line: 0, column: 0)
         }
@@ -309,6 +326,8 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
 
     private func frameFinished(gpuTime: Double, failed: Bool, error: NSError?) {
         lastGPUTime = gpuTime
+        gpuHistory.append(gpuTime * 1000)
+        if gpuHistory.count > 120 { gpuHistory.removeFirst(gpuHistory.count - 120) }
         if failed {
             governor.fault(error)
             stopShader()
@@ -325,13 +344,34 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        if paused { return }
         let wanted = desiredDrawableSize(view)
         if view.drawableSize != wanted {
             view.drawableSize = wanted
             return
         }
-        guard let pipeline, let drawable = view.currentDrawable, let display = view.currentRenderPassDescriptor,
+        guard let pipeline, let drawable = view.currentDrawable, var display = view.currentRenderPassDescriptor,
               let commands = queue.makeCommandBuffer() else { return }
+        let screenDescriptor = display          // the real screen, which `display` may be swapped away from
+        // A requested picture is drawn into a texture of its own instead of the screen, in this very frame.
+        var captureTexture: MTLTexture?
+        var captureWaiter: CheckedContinuation<Data?, Never>?
+        if let waiter = captureWaiter0 {
+            captureWaiter0 = nil
+            let cd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pipelineFormat, width: Int(view.drawableSize.width),
+                                                              height: Int(view.drawableSize.height), mipmapped: false)
+            cd.usage = [.renderTarget]
+            cd.storageMode = .shared
+            if let t = device.makeTexture(descriptor: cd) {
+                let pd = MTLRenderPassDescriptor()
+                pd.colorAttachments[0].texture = t
+                pd.colorAttachments[0].loadAction = .dontCare
+                pd.colorAttachments[0].storeAction = .store
+                display = pd
+                captureTexture = t
+                captureWaiter = waiter
+            } else { waiter.resume(returning: nil) }
+        }
         let width = Int(view.drawableSize.width), height = Int(view.drawableSize.height)
         if usesPrevious && (targets.count != 2 || targets[0].width != width || targets[0].height != height) {
             makeTargets(width: width, height: height)
@@ -345,6 +385,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         time += dt
         let tStart = CACurrentMediaTime()
         let heard = audio.update(deltaTime: dt)
+        lastHeard = heard
         motionTime += dt * heard.motionRate
         audioReportClock += dt
         if audioReportClock > 0.1 {
@@ -372,9 +413,72 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             }
         }
 
+        // Recording: the picture goes into an offscreen texture first, then to the screen, and is read back from there.
+        var recordTexture: MTLTexture?
+        if let rec = recorder, captureTexture == nil, (width & ~1) == rec.width, (height & ~1) == rec.height, blitPipeline != nil {
+            if recordTextures.count != 3 || recordTextures[0].width != width || recordTextures[0].height != height {
+                let rd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pipelineFormat, width: width, height: height, mipmapped: false)
+                rd.usage = [.renderTarget, .shaderRead]
+                rd.storageMode = .shared
+                recordTextures = (0..<3).compactMap { _ in device.makeTexture(descriptor: rd) }
+            }
+            if recordTextures.count == 3 {
+                let t = recordTextures[recordIndex % 3]
+                recordIndex += 1
+                let pd = MTLRenderPassDescriptor()
+                pd.colorAttachments[0].texture = t
+                pd.colorAttachments[0].loadAction = .dontCare
+                pd.colorAttachments[0].storeAction = .store
+                display = pd
+                recordTexture = t
+            }
+        }
+
         runBenchmarkIfAsked(view)
         calibrateIfNeeded(view)
-        guard encode(into: commands, display: display) else { return }
+        guard encode(into: commands, display: display) else { captureWaiter?.resume(returning: nil); return }
+        if let recordTexture, let rec = recorder, let blitPipeline,
+           let out = commands.makeRenderCommandEncoder(descriptor: screenDescriptor) {
+            out.setRenderPipelineState(blitPipeline)
+            out.setFragmentTexture(recordTexture, index: 0)
+            out.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            out.endEncoding()
+            rec.appendAudio(audio.takeRecordedSamples())
+            let stamp = now
+            // The video wants 8-bit BGRA: the GPU converts the picture once more into a texture the CPU can copy as it is.
+            var readable = recordTexture
+            if recordBGRA.count != 3 || recordBGRA[0].width != width || recordBGRA[0].height != height {
+                let bd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+                bd.usage = [.renderTarget]
+                bd.storageMode = .shared
+                recordBGRA = (0..<3).compactMap { _ in device.makeTexture(descriptor: bd) }
+            }
+            if recordBGRA.count == 3, let blit8 = blitPipeline8 {
+                let target = recordBGRA[(recordIndex + 2) % 3]
+                let bp = MTLRenderPassDescriptor()
+                bp.colorAttachments[0].texture = target
+                bp.colorAttachments[0].loadAction = .dontCare
+                bp.colorAttachments[0].storeAction = .store
+                if let out2 = commands.makeRenderCommandEncoder(descriptor: bp) {
+                    out2.setRenderPipelineState(blit8)
+                    out2.setFragmentTexture(recordTexture, index: 0)
+                    out2.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                    out2.endEncoding()
+                    readable = target
+                }
+            }
+            let frameTexture = readable
+            commands.addCompletedHandler { cb in
+                if cb.status != .error { rec.appendFrame(frameTexture, at: stamp) }
+            }
+        }
+        if let captureTexture, let captureWaiter {
+            let format = pipelineFormat
+            let maxWidth = captureMaxWidth
+            commands.addCompletedHandler { cb in
+                captureWaiter.resume(returning: cb.status == .error ? nil : ShaderRenderer.pngData(of: captureTexture, format: format, maxWidth: maxWidth))
+            }
+        }
 
         commands.addCompletedHandler { [weak self] cb in
             let t = cb.gpuEndTime - cb.gpuStartTime
@@ -383,12 +487,21 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             Task { @MainActor [weak self] in self?.frameFinished(gpuTime: t, failed: failed, error: error) }
         }
         healthClock += dt
+        statFrames += 1
+        if now - fpsWindowStart >= 1 {                      // the frame rate that is really reached
+            measuredFPS = Double(statFrames) / (now - fpsWindowStart)
+            statFrames = 0
+            fpsWindowStart = now
+        }
         if healthClock > 0.25 {
             healthClock = 0
             var info = String(format: "%.0f × %.0f px · %d fps · scale %.2f", view.drawableSize.width, view.drawableSize.height,
                               governor.fps, manifestScale * governor.scaleFactor)
             if let base = governor.baseCost { info += String(format: " · %.1f ms bei vollem Takt", base * 1000) }
             onHealth?(governor.health, (governor.baseCost ?? governor.gpuAverage) * 1000, info)
+            onStats?(PerfStats(liveMs: governor.gpuAverage * 1000, fullClockMs: governor.baseCost.map { $0 * 1000 },
+                               slowestMs: gpuHistory.max() ?? 0, fps: measuredFPS, targetFPS: governor.fps,
+                               history: gpuHistory.suffix(90).map { Float($0) }))
         }
         commands.present(drawable)
         commands.commit()
@@ -465,7 +578,184 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         return true
     }
 
+    // MARK: capture
+
+    // MARK: recording
+
+    private(set) var recorder: PreviewRecorder?
+    private var recordTextures: [MTLTexture] = []
+    private var recordBGRA: [MTLTexture] = []
+    private var recordIndex = 0
+
+    /// Starts writing the preview (and the sound) to `url`. False when the file cannot be made.
+    func startRecording(to url: URL) -> Bool {
+        guard recorder == nil, let view else { return false }
+        let withAudio = audio.source != .testSignal
+        guard let rec = PreviewRecorder(url: url, width: Int(view.drawableSize.width), height: Int(view.drawableSize.height),
+                                        audioSampleRate: withAudio ? audio.captureRate : nil) else { return false }
+        _ = audio.takeRecordedSamples(restart: true)
+        governor.frozen = true
+        recorder = rec
+        return true
+    }
+
+    /// Ends the recording; `done` gets whether the file was written.
+    func stopRecording(_ done: @escaping @MainActor (Bool) -> Void) {
+        guard let rec = recorder else { done(false); return }
+        recorder = nil
+        governor.frozen = false
+        recordTextures = []
+        recordBGRA = []
+        rec.finish { ok in Task { @MainActor in done(ok) } }
+    }
+
+    /// What the shaders heard in the last frame.
+    private(set) var lastHeard = AudioFeatures()
+    private var captureMaxWidth = 900
+    private var captureWaiter0: CheckedContinuation<Data?, Never>?
+
+    /// A PNG of the next frame (at most 900 px wide), or nil when nothing is drawing.
+    func capturePreview(maxWidth: Int = 900) async -> Data? {
+        guard pipeline != nil, !paused, captureWaiter0 == nil else { return nil }
+        captureMaxWidth = maxWidth
+        return await withCheckedContinuation { (c: CheckedContinuation<Data?, Never>) in
+            captureWaiter0 = c
+            Task { @MainActor [weak self] in            // nothing draws (window hidden): do not wait forever
+                try? await Task.sleep(for: .seconds(3))
+                if let w = self?.captureWaiter0 { self?.captureWaiter0 = nil; w.resume(returning: nil) }
+            }
+        }
+    }
+
+    nonisolated static func pngData(of texture: MTLTexture, format: MTLPixelFormat, maxWidth: Int = 900) -> Data? {
+        let w = texture.width, h = texture.height
+        guard w > 0, h > 0 else { return nil }
+        let bytesPerPixel = format == .rgba16Float ? 8 : 4
+        var raw = [UInt8](repeating: 0, count: w * h * bytesPerPixel)
+        texture.getBytes(&raw, bytesPerRow: w * bytesPerPixel, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        for i in 0..<(w * h) {
+            switch format {
+            case .rgba16Float:
+                for c in 0..<3 {
+                    let half = raw.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: i * 8 + c * 2, as: Float16.self) }
+                    rgba[i * 4 + c] = UInt8(max(0, min(1, Float(half))) * 255 + 0.5)
+                }
+            case .bgra8Unorm, .bgra8Unorm_srgb:
+                rgba[i * 4] = raw[i * 4 + 2]; rgba[i * 4 + 1] = raw[i * 4 + 1]; rgba[i * 4 + 2] = raw[i * 4]
+            default:
+                rgba[i * 4] = raw[i * 4]; rgba[i * 4 + 1] = raw[i * 4 + 1]; rgba[i * 4 + 2] = raw[i * 4 + 2]
+            }
+        }
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let provider = CGDataProvider(data: Data(rgba) as CFData),
+              var image = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider,
+                                  decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return nil }
+        if w > maxWidth {
+            let nw = maxWidth, nh = max(1, h * maxWidth / w)
+            if let ctx = CGContext(data: nil, width: nw, height: nh, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+                ctx.interpolationQuality = .high
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: nw, height: nh))
+                if let scaled = ctx.makeImage() { image = scaled }
+            }
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, nil)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
+    }
+
+    // MARK: cost map
+
+    /// Times the picture tile by tile: each tile is drawn many times on its own (the rest of the screen is cut away
+    /// with a scissor rectangle), so what each part of the screen costs shows up. Normal drawing stops meanwhile.
+    func measureCostMap(progress: @escaping (Double) -> Void) async -> CostMap? {
+        guard let pipeline, let view, !costMapRunning else { return nil }
+        costMapRunning = true
+        paused = true
+        defer { costMapRunning = false; paused = false }
+
+        let size = view.drawableSize
+        let width = Int(size.width), height = Int(size.height)
+        guard width > 8, height > 8 else { return nil }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pipelineFormat, width: width, height: height, mipmapped: false)
+        d.usage = [.renderTarget]
+        d.storageMode = .private
+        guard let target = device.makeTexture(descriptor: d) else { return nil }
+        let previousTexture = usesPrevious && targets.count == 2 ? targets[1 - current] : blankPrevious
+        let stateTexture = usesState && states.count == 2 ? states[stateIndex] : blankState
+
+        /// GPU seconds of `repeats` draws of the picture limited to `rect`.
+        func time(_ rect: MTLScissorRect, repeats: Int) async -> Double? {
+            guard let cb = queue.makeCommandBuffer() else { return nil }
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = target
+            pass.colorAttachments[0].loadAction = .dontCare
+            pass.colorAttachments[0].storeAction = .dontCare
+            guard let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+            enc.setRenderPipelineState(pipeline)
+            bind(enc, previous: previousTexture, state: stateTexture)
+            enc.setScissorRect(rect)
+            for _ in 0..<repeats { enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3) }
+            enc.endEncoding()
+            return await withCheckedContinuation { (continuation: CheckedContinuation<Double?, Never>) in
+                cb.addCompletedHandler { cb in
+                    continuation.resume(returning: cb.status == .error ? nil : cb.gpuEndTime - cb.gpuStartTime)
+                }
+                cb.commit()
+            }
+        }
+
+        let whole = MTLScissorRect(x: 0, y: 0, width: width, height: height)
+        // Warm up so the GPU is at full clock, then see what the fixed cost of a pass is and what the whole picture costs.
+        for _ in 0..<4 { _ = await time(whole, repeats: 8) }
+        var overheads: [Double] = []
+        for _ in 0..<3 { if let t = await time(MTLScissorRect(x: 0, y: 0, width: 1, height: 1), repeats: 0) { overheads.append(t) } }
+        let overhead = overheads.min() ?? 0
+        guard let wholeTime = await time(whole, repeats: 6) else { return nil }
+        let perFrame = max((wholeTime - overhead) / 6, 1e-5)
+
+        let cols = 6
+        let rows = max(4, min(14, Int((Double(cols) * Double(height) / Double(width)).rounded())))
+        let tiles = cols * rows
+        // Enough draws per tile for a measurable time, but not so many that a heavy shader takes long.
+        let repeats = max(12, min(64, Int(0.012 / (perFrame / Double(tiles)))))
+        var ms = [Float](repeating: 0, count: tiles)
+        for i in 0..<tiles {
+            let c = i % cols, r = i / cols
+            let x0 = c * width / cols, x1 = (c + 1) * width / cols
+            let y0 = r * height / rows, y1 = (r + 1) * height / rows
+            guard let t = await time(MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0), repeats: repeats) else { return nil }
+            ms[i] = Float(max(t - overhead, 0) / Double(repeats) * 1000)
+            progress(Double(i + 1) / Double(tiles))
+        }
+        return CostMap(cols: cols, rows: rows, pixelsWide: width, pixelsHigh: height, ms: ms)
+    }
+
     // MARK: benchmark
+
+    /// GPU time per frame at full clock for each draw scale (a share of the device's native pixels), median of a few dozen frames.
+    func benchmark(scales: [Double]) -> [(scale: Double, width: Int, height: Int, ms: Double)] {
+        guard pipeline != nil, let player, !benchmarkRunning else { return [] }
+        benchmarkRunning = true
+        paused = true
+        defer { benchmarkRunning = false; paused = false }
+        var out: [(Double, Int, Int, Double)] = []
+        for t in scales {
+            let size = CGSize(width: (player.pointsSize.width * player.profile.nativeScale * t).rounded(),
+                              height: (player.pointsSize.height * player.profile.nativeScale * t).rounded())
+            guard size.width >= 16, size.height >= 16 else { continue }
+            var times = measureFullClock(size: size, maxFrames: 46, skip: 10, timeLimit: 2).sorted()
+            if times.isEmpty { break }
+            let median = times[times.count / 2]
+            times.removeAll()
+            out.append((t, Int(size.width), Int(size.height), median * 1000))
+        }
+        return out
+    }
+    private var benchmarkRunning = false
 
     private var benchStarted = false
     private var calibrating = false

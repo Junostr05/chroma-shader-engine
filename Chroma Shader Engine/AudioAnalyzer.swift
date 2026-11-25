@@ -133,7 +133,89 @@ final class AudioAnalyzer {
     }
 
     /// Analyses the newest 2048 samples. Call once per drawn frame.
+    /// A fixed, repeatable signal (120 bpm kick, slow mids, shimmering treble) instead of the real audio, for judging shaders.
+    enum Source: String { case system, testSignal, file }
+
+    /// Where the sound comes from: what the Mac plays, the fixed test signal, or an audio file played by the app.
+    var source: Source = .system {
+        didSet {
+            guard source != oldValue else { return }
+            if source == .testSignal { testClock = 0 }
+            if oldValue == .file && source != .file { filePlayer.stop(); started = false; start() }
+            if source == .file { capture.stop(); started = true; status = .listening }
+        }
+    }
+    var testMode: Bool {
+        get { source == .testSignal }
+        set { source = newValue ? .testSignal : .system }
+    }
+    @MainActor lazy var filePlayer = AudioFilePlayer(capture: capture)
+    private var testClock: Float = 0
+
+    private func synthetic(_ dt: Float) -> AudioFeatures {
+        testClock += dt
+        let period: Float = 0.5
+        let phase = testClock.truncatingRemainder(dividingBy: period)
+        var f = AudioFeatures()
+        f.beat = exp(-5 * phase)
+        f.beatCount = floor(testClock / period) + 1
+        f.bpm = 120
+        f.bass = clamp01(0.25 + 0.65 * f.beat)
+        f.mid = clamp01(0.4 + 0.15 * sin(testClock * 1.7))
+        f.treble = clamp01(0.3 + 0.2 * sin(testClock * 5.3) * sin(testClock * 0.9))
+        f.level = clamp01(0.5 * f.bass + 0.3 * f.mid + 0.2 * f.treble)
+        f.energy = 0.6
+        f.brightness = 0.35
+        f.motionRate = 0.9
+        f.key[0] = 1; f.key[4] = 0.7; f.key[7] = 0.8
+        for i in 0..<f.spectrum.count {
+            let x = Float(i) / Float(f.spectrum.count - 1)
+            func bump(_ c: Float, _ w: Float) -> Float { exp(-pow((x - c) / w, 2)) }
+            f.spectrum[i] = clamp01(f.bass * bump(0.12, 0.08) + f.mid * bump(0.45, 0.15) + f.treble * bump(0.8, 0.12))
+        }
+        for i in 0..<f.wave.count {
+            f.wave[i] = sin(2 * .pi * (Float(i) / Float(f.wave.count) * 3 + testClock * 2)) * f.level
+        }
+        return f
+    }
+
+    /// Values set by hand (the frame inspector) that replace what was heard.
+    enum Field: String, CaseIterable, Identifiable {
+        case level, bass, mid, treble, energy, brightness, beat, bpm
+        var id: String { rawValue }
+    }
+    var overrides: [Field: Float] = [:]
+
+    private var recordMark = 0
+    var captureRate: Double { capture.sampleRate }
+    /// The samples that arrived since the last call (for the recording), or none when the sound is the synthetic test signal.
+    func takeRecordedSamples(restart: Bool = false) -> [Float] {
+        let total = capture.totalSamples
+        defer { recordMark = total }
+        guard !restart, source != .testSignal else { return [] }
+        let n = min(total - recordMark, 16000)
+        return n > 0 ? capture.latest(n) : []
+    }
+
     func update(deltaTime dt: Float) -> AudioFeatures {
+        var f = heard(deltaTime: dt)
+        for (field, v) in overrides {
+            switch field {
+            case .level: f.level = v
+            case .bass: f.bass = v
+            case .mid: f.mid = v
+            case .treble: f.treble = v
+            case .energy: f.energy = v
+            case .brightness: f.brightness = v
+            case .beat: f.beat = v
+            case .bpm: f.bpm = v
+            }
+        }
+        return f
+    }
+
+    private func heard(deltaTime dt: Float) -> AudioFeatures {
+        if source == .testSignal { return synthetic(dt) }
         let n = Self.fftSize
         let samples = capture.latest(n + 1024)
         let sampleRate = Float(capture.sampleRate)

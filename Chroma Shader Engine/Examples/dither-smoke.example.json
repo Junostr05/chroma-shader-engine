@@ -1,0 +1,142 @@
+{
+  "contract": 1,
+  "name": "Dither Smoke (by JSTR)",
+  "fps": 60,
+  "uses": [
+    "previous",
+    "lyrics"
+  ],
+  "scale": 0.5,
+  "params": [
+    {
+      "id": "square",
+      "type": "toggle",
+      "label": "Square dots",
+      "default": false
+    },
+    {
+      "id": "cover",
+      "type": "toggle",
+      "label": "Cover colors",
+      "default": true
+    },
+    {
+      "id": "lyrics",
+      "type": "toggle",
+      "label": "Lyrics",
+      "default": false
+    },
+    {
+      "id": "lyricsmoke",
+      "type": "toggle",
+      "label": "Lyrics: smoke (off: karaoke)",
+      "default": true
+    },
+    {
+      "id": "gust",
+      "type": "toggle",
+      "label": "Color wave on song change",
+      "default": true
+    },
+    {
+      "id": "react",
+      "max": 2,
+      "min": 0,
+      "step": 0.05,
+      "type": "float",
+      "label": "Reactivity",
+      "default": 0.9
+    },
+    {
+      "id": "speed",
+      "max": 2,
+      "min": 0,
+      "step": 0.05,
+      "type": "float",
+      "label": "Speed",
+      "default": 1
+    },
+    {
+      "id": "swirl",
+      "max": 3,
+      "min": 0,
+      "step": 0.05,
+      "type": "float",
+      "label": "Beat swirls",
+      "default": 1.8
+    },
+    {
+      "id": "drops",
+      "max": 2,
+      "min": 0,
+      "step": 0.05,
+      "type": "float",
+      "label": "Drops & build-ups",
+      "default": 1
+    },
+    {
+      "id": "breath",
+      "max": 3,
+      "min": 0,
+      "step": 0.05,
+      "type": "float",
+      "label": "Tempo breathing",
+      "default": 1.4
+    },
+    {
+      "id": "detail",
+      "max": 3,
+      "min": 0,
+      "step": 0.05,
+      "type": "float",
+      "label": "Fine motion",
+      "default": 1.9
+    },
+    {
+      "id": "density",
+      "max": 1,
+      "min": 0,
+      "step": 0.05,
+      "type": "float",
+      "label": "Smoke amount",
+      "default": 0.3
+    },
+    {
+      "id": "linger",
+      "max": 6,
+      "min": 0.8,
+      "step": 0.1,
+      "type": "float",
+      "label": "Smoke lifetime (s)",
+      "default": 1.8
+    },
+    {
+      "id": "colors",
+      "max": 4,
+      "min": 2,
+      "step": 1,
+      "type": "float",
+      "label": "Cover colors: count",
+      "default": 2
+    },
+    {
+      "id": "cell",
+      "max": 16,
+      "min": 4,
+      "step": 0.5,
+      "type": "float",
+      "label": "Grid size",
+      "default": 7
+    },
+    {
+      "id": "grain",
+      "max": 1,
+      "min": 0,
+      "step": 0.05,
+      "type": "float",
+      "label": "Grain",
+      "default": 0.35
+    }
+  ],
+  "description": "v6 · Flowing smoke as a dot pattern in cover colors: bass drives the current, beats swirl the clouds, build-ups draw it in, drops blast it out, each new song ripples out from the cover."
+}

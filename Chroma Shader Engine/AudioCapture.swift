@@ -126,6 +126,26 @@ nonisolated final class AudioCapture: @unchecked Sendable {
         }
     }
 
+    /// Adds mono samples that did not come from the system tap (an audio file that is playing).
+    func append(_ samples: UnsafeBufferPointer<Float>, sampleRate: Double) {
+        guard let base = samples.baseAddress, samples.count > 0 else { return }
+        ring.withLock { r in
+            r.sampleRate = sampleRate
+            let cap = r.samples.count
+            var done = 0
+            let frames = samples.count
+            while done < frames {
+                let chunk = min(frames - done, cap - r.head)
+                r.samples.withUnsafeMutableBufferPointer { dst in
+                    (dst.baseAddress! + r.head).update(from: base + done, count: chunk)
+                }
+                r.head = (r.head + chunk) % cap
+                done += chunk
+            }
+            r.written += frames
+        }
+    }
+
     /// The most recent `count` samples, oldest first (zeros where nothing has arrived yet). Copied in at most two blocks.
     func latest(_ count: Int) -> [Float] {
         ring.withLock { r in

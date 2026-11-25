@@ -3,15 +3,21 @@ import AppKit
 
 /// The window: the shaders on the left, the device preview with the editor in the middle, the details on the right.
 struct ContentView: View {
-    @State private var store = ShaderStore()
+    let store: ShaderStore
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var permission: AudioPermission
     @State private var showSetup: Bool
+    @State private var showSettings = false
+    @State private var settingsTab = 0
+    @State private var mcp = MCPService()
     @AppStorage("showEditor") private var showEditor = true
     @AppStorage("showInspector") private var showInspector = true
 
     static let setupDoneKey = "setupDone"
 
-    init() {
+    init(store: ShaderStore) {
+        self.store = store
         let p = AudioPermission()
         _permission = State(initialValue: p)
         _showSetup = State(initialValue: !UserDefaults.standard.bool(forKey: Self.setupDoneKey) || p.state != .granted
@@ -23,17 +29,35 @@ struct ContentView: View {
             SidebarView(store: store)
                 .navigationSplitViewColumnWidth(min: 170, ideal: 200, max: 260)
         } detail: {
-            HSplitView {
-                PreviewPane(store: store)
-                    .frame(minWidth: 320)
-                if showEditor {
-                    EditorPanel(store: store)
-                        .frame(minWidth: 300, idealWidth: 420)
+            // The inspector is an ordinary column: the system's floating .inspector panel slid over the right part of the
+            // editor and hid its end of line and its scroll bar.
+            HStack(spacing: 0) {
+                if store.previewDetached && (store.editorDetached || !showEditor) {
+                    VStack(spacing: 10) {
+                        Image(systemName: "rectangle.on.rectangle").font(.largeTitle).foregroundStyle(.secondary)
+                        Text(tr("Preview and code are in their own windows.", "Vorschau und Code sind in eigenen Fenstern.")).foregroundStyle(.secondary)
+                        Text(tr("The buttons in the toolbar bring them back.", "Mit den Knöpfen oben in der Leiste kommen sie zurück.")).font(.caption).foregroundStyle(.tertiary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    HSplitView {
+                        if !store.previewDetached {
+                            PreviewPane(store: store, onDetach: { detach(.preview) })
+                                .frame(minWidth: 280)
+                        }
+                        if showEditor && !store.editorDetached {
+                            EditorPanel(store: store, onDetach: { detach(.editor) })
+                                .frame(minWidth: 280, idealWidth: 420)
+                        }
+                    }
                 }
-            }
-            .inspector(isPresented: $showInspector) {
-                InspectorView(store: store, permission: permission) { showSetup = true }
-                    .inspectorColumnWidth(min: 250, ideal: 280, max: 360)
+                if showInspector {
+                    Divider()
+                    InspectorView(store: store, permission: permission) { showSetup = true }
+                        .frame(minWidth: 260, idealWidth: 290, maxWidth: 340)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                }
             }
         }
         .navigationTitle(store.selected?.name ?? "Chroma Shader Engine")
@@ -46,28 +70,57 @@ struct ContentView: View {
                         .padding(.horizontal, 6)
                 }
                 .buttonStyle(.plain)
-                .help("Audio-Einstellungen öffnen")
+                .help(tr("Open audio settings", "Audio-Einstellungen öffnen"))
+            }
+            // Their own toolbar group, apart from the audio indicator: each button shows what flows back into the window.
+            ToolbarItemGroup(placement: .navigation) {
+                if store.previewDetached {
+                    Button { attach(.preview) } label: {
+                        Label(tr("Attach preview", "Vorschau einfügen"), systemImage: "arrow.down.right.and.arrow.up.left")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help(tr("Bring the preview back into the main window", "Die Vorschau wieder ins Hauptfenster holen"))
+                }
+                if store.editorDetached {
+                    Button { attach(.editor) } label: {
+                        Label(tr("Attach code", "Code einfügen"), systemImage: "arrow.down.right.and.arrow.up.left")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help(tr("Bring the code back into the main window", "Den Code wieder ins Hauptfenster holen"))
+                }
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                Button { store.save() } label: { Label("Sichern", systemImage: "square.and.arrow.down") }
-                    .keyboardShortcut("s", modifiers: .command)
+                Button { settingsTab = 1; showSettings = true } label: { Label(tr("Agents", "Agenten"), systemImage: "point.3.connected.trianglepath.dotted") }
+                    .help(tr("Connect Claude or Codex", "Claude oder Codex verbinden"))
+                Button { settingsTab = 0; showSettings = true } label: { Label(tr("Settings", "Einstellungen"), systemImage: "gearshape") }
+                    .help(tr("Settings (⌘,)", "Einstellungen (⌘,)"))
+                Button { store.save() } label: { Label(tr("Save", "Sichern"), systemImage: "square.and.arrow.down") }
                     .disabled(!store.dirty)
-                    .help("Shader sichern (⌘S)")
-                Toggle(isOn: $showEditor) { Label("Editor", systemImage: "curlybraces") }
+                    .help(tr("Save shader (⌘S)", "Shader sichern (⌘S)"))
+                Toggle(isOn: $showEditor) { Label(tr("Editor", "Editor"), systemImage: "curlybraces") }
                     .toggleStyle(.button)
-                    .help("Editor ein- oder ausblenden")
-                Toggle(isOn: $showInspector) { Label("Informationen", systemImage: "sidebar.trailing") }
+                    .help(tr("Show or hide the editor", "Editor ein- oder ausblenden"))
+                Toggle(isOn: $showInspector) { Label(tr("Inspector", "Informationen"), systemImage: "sidebar.trailing") }
                     .toggleStyle(.button)
-                    .help("Informationen ein- oder ausblenden")
+                    .help(tr("Show or hide the inspector", "Informationen ein- oder ausblenden"))
             }
         }
+        .onAppear {
+            mcp.store = store
+            if UserDefaults.standard.bool(forKey: MCPService.enabledKey) { mcp.start() }
+            if ProcessInfo.processInfo.environment["CHROMA_ANALYSIS_TEST"] != nil { store.runAnalysisSelfTest() }
+        }
+        .onChange(of: store.settingsRequest) { _, tab in
+            if let tab { settingsTab = tab; showSettings = true; store.settingsRequest = nil }
+        }
+        .sheet(isPresented: $showSettings) { SettingsView(store: store, mcp: mcp, tab: $settingsTab) { showSettings = false } }
         .sheet(isPresented: $showSetup) {
             SetupView(store: store, permission: permission) {
                 UserDefaults.standard.set(true, forKey: Self.setupDoneKey)
                 showSetup = false
             }
         }
-        .frame(minWidth: 1080, minHeight: 640)
+        .frame(minWidth: 940, minHeight: 600)
         .onChange(of: permission.state) { _, state in
             if state == .granted { store.restartAudio() }
         }
@@ -78,15 +131,50 @@ struct ContentView: View {
     }
 }
 
+extension ContentView {
+    fileprivate func detach(_ kind: DetachedKind) {
+        if kind == .preview { store.previewDetached = true } else { store.editorDetached = true }
+        openWindow(id: kind.rawValue, value: kind.rawValue)
+    }
+
+    fileprivate func attach(_ kind: DetachedKind) {
+        if kind == .preview { store.previewDetached = false } else { store.editorDetached = false }
+        dismissWindow(id: kind.rawValue)
+    }
+}
+
 /// The device the shader draws, on a neutral background.
 struct PreviewPane: View {
     let store: ShaderStore
+    var onDetach: (() -> Void)?
 
     var body: some View {
         ZStack {
             Rectangle().fill(Color(nsColor: .underPageBackgroundColor))
             device
-                .padding(28)
+                .padding(EdgeInsets(top: 28, leading: 28, bottom: 46, trailing: 28))
+        }
+        .overlay(alignment: .bottom) { StatusPill(store: store).padding(.bottom, 12) }
+        .overlay(alignment: .topTrailing) {
+            HStack(spacing: 8) {
+                Button { store.toggleRecording() } label: {
+                    Image(systemName: store.isRecording ? "stop.fill" : "record.circle")
+                        .foregroundStyle(.red)
+                }
+                .glassButtonStyle()
+                .buttonBorderShape(.circle)
+                .help(store.isRecording ? tr("Stop recording", "Aufnahme beenden") : tr("Record the preview with its sound", "Die Vorschau mit Ton aufnehmen"))
+                if let onDetach {
+                    Button(action: onDetach) { Image(systemName: "arrow.up.forward.app") }
+                        .glassButtonStyle()
+                        .buttonBorderShape(.circle)
+                        .help(tr("Detach the preview into its own window", "Vorschau in ein eigenes Fenster lösen"))
+                }
+            }
+            .padding(10)
+        }
+        .overlay(alignment: .top) {
+            if store.isRecording { RecordingPill(start: store.recordingStart).padding(.top, 14) }
         }
     }
 
@@ -97,13 +185,16 @@ struct PreviewPane: View {
             PlayerOverlay(model: store.player)
             TouchCatcher(model: store.player)
         }
+        .overlay {
+            if store.showCostMap, let map = store.costMap { CostMapOverlay(map: map) }
+        }
         .aspectRatio(store.player.aspect, contentMode: .fit)
         .clipShape(shape)
         .overlay(shape.strokeBorder(.white.opacity(0.14), lineWidth: 1))
         .shadow(color: .black.opacity(0.35), radius: 20, y: 10)
         .overlay(alignment: .bottom) {
             if let failure = store.failure {
-                Label(failure.line > 0 ? "Zeile \(failure.line): \(failure.message)" : failure.message,
+                Label(failure.line > 0 ? tr("Line \(failure.line): \(failure.message)", "Zeile \(failure.line): \(failure.message)") : failure.message,
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .symbolRenderingMode(.multicolor)
@@ -113,6 +204,56 @@ struct PreviewPane: View {
                     .padding(14)
                     .frame(maxWidth: 360)
             }
+        }
+    }
+}
+
+/// The state of the open shader at a glance, under the device: runs or not, frame rate and GPU time.
+struct StatusPill: View {
+    let store: ShaderStore
+
+    private var colour: Color {
+        if store.failure != nil { return .red }
+        switch store.health {
+        case .ok: return .green
+        case .slowed: return .orange
+        case .stopped: return .red
+        }
+    }
+
+    private var text: String {
+        if let f = store.failure { return f.line > 0 ? tr("Error in line \(f.line)", "Fehler in Zeile \(f.line)") : tr("Error", "Fehler") }
+        if case .stopped = store.health { return tr("Stopped", "Angehalten") }
+        let p = store.perf
+        return String(format: "%.0f fps · %.1f ms GPU", p.fps, p.fullClockMs ?? p.liveMs)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(colour).frame(width: 7, height: 7)
+            Text(text).font(.caption.monospacedDigit())
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .glassCapsule()
+        .help(tr("Frame rate and GPU time per frame; details in the Analysis tab", "Frame-Rate und GPU-Zeit pro Bild; Details im Reiter „Analyse“"))
+    }
+}
+
+/// "● 00:12" while the preview is being recorded.
+struct RecordingPill: View {
+    let start: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { context in
+            let seconds = max(Int(context.date.timeIntervalSince(start)), 0)
+            HStack(spacing: 6) {
+                Circle().fill(.red).frame(width: 8, height: 8)
+                Text(String(format: "%02d:%02d", seconds / 60, seconds % 60)).font(.caption.monospacedDigit())
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .glassCapsule()
         }
     }
 }

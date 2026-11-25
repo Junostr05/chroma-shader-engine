@@ -7,38 +7,82 @@ struct InspectorView: View {
     let permission: AudioPermission
     let onAudioSetup: () -> Void
 
-    var body: some View {
-        @Bindable var player = store.player
-        Form {
-            Section("Wiedergabe") {
-                LabeledContent("Audio") { AudioStatusLabel(status: store.audioStatus, permission: permission) }
-                LevelBar(level: store.audioLevel, active: store.audioStatus == .listening && permission.state == .granted)
-                Button("Audiozugriff …", action: onAudioSetup)
+    private enum Tab: String, CaseIterable, Identifiable, Hashable {
+        case params, device, analysis
+        var id: String { rawValue }
+        @MainActor var title: String {
+            switch self {
+            case .params: tr("Parameters", "Parameter")
+            case .device: tr("Device", "Gerät")
+            case .analysis: tr("Analysis", "Analyse")
             }
+        }
+    }
+    @AppStorage("inspectorTab") private var tabName = Tab.params.rawValue
+    private var tab: Tab { Tab(rawValue: tabName) ?? .params }
 
-            Section("Gerät") {
-                Picker("Gerät", selection: $player.profile) {
+    var body: some View {
+        VStack(spacing: 0) {
+            GlassTabBar(tabs: Tab.allCases, title: { $0.title }, selection: Binding(get: { tab }, set: { tabName = $0.rawValue }))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            Group {
+                switch tab {
+                case .params: paramsTab
+                case .device: deviceTab
+                case .analysis: Form { AnalysisSection(store: store) }.formStyle(.grouped)
+                }
+            }
+        }
+    }
+
+    private var paramsTab: some View {
+        Form {
+            Section {
+                if store.controls.isEmpty {
+                    Text(tr("This shader has no parameters. They are listed in the manifest under “params”.", "Dieser Shader hat keine Parameter. Sie stehen im Manifest unter „params“."))
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.controls) { ParamRow(store: store, control: $0) }
+                }
+            } header: {
+                HStack {
+                    Text(tr("Parameters", "Parameter"))
+                    Spacer()
+                    Button(tr("Reset", "Zurücksetzen")) { store.resetParams() }
+                        .controlSize(.small)
+                        .disabled(store.controls.isEmpty || store.paramsAtDefault)
+                        .help(tr("Reset all parameters to the values in the manifest", "Alle Parameter auf die Werte aus dem Manifest zurücksetzen"))
+                }
+            }
+            HistorySection(store: store)
+        }
+        .formStyle(.grouped)
+    }
+
+    private var deviceTab: some View {
+        @Bindable var player = store.player
+        return Form {
+            Section(tr("Device", "Gerät")) {
+                Picker(tr("Device", "Gerät"), selection: $player.profile) {
                     ForEach(DeviceProfile.all) { Text($0.name).tag($0) }
                 }
-                Toggle("Querformat", isOn: $player.landscape)
+                Toggle(tr("Landscape", "Querformat"), isOn: $player.landscape)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Neigung")
+                    HStack {
+                        Text(tr("Tilt", "Neigung"))
+                        Spacer()
+                        Button(tr("Reset", "Zurücksetzen")) { player.tilt = .zero }
+                            .controlSize(.small)
+                            .disabled(player.tilt == .zero)
+                    }
                     TiltPad(tilt: $player.tilt)
-                    Text("Ziehen neigt das Gerät, ein Doppelklick setzt zurück. Die Maus ist ein Finger, mit ⌥ kommt ein zweiter dazu.")
+                    Text(tr("Drag to tilt the device, double-click to reset. The mouse is a finger; hold ⌥ to add a second one.", "Ziehen neigt das Gerät, ein Doppelklick setzt zurück. Die Maus ist ein Finger, mit ⌥ kommt ein zweiter dazu."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
-
-            if !store.controls.isEmpty {
-                Section("Parameter") {
-                    ForEach(store.controls) { ParamRow(store: store, control: $0) }
-                }
-            }
-
-            Section("Leistung") {
-                HealthRows(store: store)
-            }
+            SoundSection(store: store, permission: permission, onAudioSetup: onAudioSetup)
         }
         .formStyle(.grouped)
     }
@@ -52,7 +96,7 @@ struct LevelBar: View {
     var body: some View {
         ProgressView(value: Double(min(max(level, 0), 1)))
             .tint(active ? .green : .gray)
-            .accessibilityLabel("Pegel")
+            .accessibilityLabel(tr("Level", "Pegel"))
     }
 }
 
@@ -77,12 +121,12 @@ struct AudioStatusLabel: View {
     }
 
     private var text: String {
-        if permission.state != .granted { return "Kein Audiozugriff" }
+        if permission.state != .granted { return tr("No audio access", "Kein Audiozugriff") }
         switch status {
-        case .listening: return "Hört zu"
-        case .silent: return "Kein Signal"
-        case .starting: return "Startet …"
-        case .failed: return "Audiofehler"
+        case .listening: return tr("Listening", "Hört zu")
+        case .silent: return tr("No signal", "Kein Signal")
+        case .starting: return tr("Starting …", "Startet …")
+        case .failed: return tr("Audio error", "Audiofehler")
         }
     }
 }
@@ -147,19 +191,18 @@ struct HealthRows: View {
     var body: some View {
         switch store.health {
         case .ok:
-            LabeledContent("GPU") { Text(String(format: "%.1f ms", store.gpuMilliseconds)).monospacedDigit() }
-            LabeledContent("Darstellung") { Text(store.renderInfo).multilineTextAlignment(.trailing) }
+            LabeledContent(tr("Rendering", "Darstellung")) { Text(store.renderInfo).multilineTextAlignment(.trailing).font(.caption) }
         case .slowed(let message):
             LabeledContent("GPU") { Text(String(format: "%.1f ms", store.gpuMilliseconds)).monospacedDigit() }
             Label(message, systemImage: "gauge.with.dots.needle.33percent")
                 .foregroundStyle(.orange)
                 .font(.callout)
         case .stopped(let title, let detail):
-            Label("Angehalten: \(title)", systemImage: "exclamationmark.octagon.fill")
+            Label(tr("Stopped: \(title)", "Angehalten: \(title)"), systemImage: "exclamationmark.octagon.fill")
                 .foregroundStyle(.red)
                 .font(.callout.bold())
             Text(detail).font(.caption).foregroundStyle(.secondary)
-            Button("Neu starten") { store.apply(keepValues: true) }
+            Button(tr("Restart", "Neu starten")) { store.apply(keepValues: true) }
         }
     }
 }
@@ -188,6 +231,6 @@ struct TiltPad: View {
             .onTapGesture(count: 2) { tilt = .zero }
         }
         .frame(height: 110)
-        .accessibilityLabel("Neigung")
+        .accessibilityLabel(tr("Tilt", "Neigung"))
     }
 }

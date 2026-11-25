@@ -1,0 +1,5 @@
+{ "contract": 1, "name": "Now Playing", "uses": ["text", "lyrics", "texts"], "libs": ["color", "sdf"],
+  "texts": [
+    { "id": "title", "template": "{title}", "font": "system-rounded", "size": 26, "weight": "bold", "maxWidth": 300 },
+    { "id": "clock", "template": "{elapsed} / {duration}   {bpm} BPM   {key}", "font": "system-mono", "size": 12 }
+  ] }

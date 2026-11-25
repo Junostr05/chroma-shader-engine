@@ -1,4 +1,6 @@
 import Foundation
+import AppKit
+import UniformTypeIdentifiers
 import Observation
 
 enum EditorFile: String, CaseIterable, Identifiable {
@@ -29,11 +31,51 @@ final class ShaderStore {
     var controls: [ParamControl] = [] {
         didSet { renderer?.paramSlots = ParamControl.slots(controls) }
     }
+    /// The manifest the open shader runs with (what the app filled in included): the source of the parameter defaults.
+    @ObservationIgnored var runningManifest: ShaderManifest?
     var audioLevel: Float = 0
     /// "Title — Artist" of what is playing, for the window's subtitle.
     var nowPlayingTitle = ""
     var audioStatus: AudioAnalyzer.Status = .starting
     var health: ShaderHealth = .ok
+    // The analysis.
+    var perf = PerfStats()
+    var costMap: CostMap?
+    var showCostMap = false
+    /// The preview and the code editor can live in windows of their own.
+    var previewDetached = false
+    /// Asked for from the menu bar (the views react): rename or trash a shader, open the settings on a tab.
+    var renameRequest: ShaderItem?
+    var deleteRequest: ShaderItem?
+    var settingsRequest: Int?
+    /// Where the sound comes from, the audio file in use, and values set by hand (the sound section in the inspector).
+    var audioSource: AudioAnalyzer.Source = .system {
+        didSet { renderer?.audio.source = audioSource }
+    }
+    var audioFileName = ""
+    var audioFilePlaying = false
+    var audioOverrides: [AudioAnalyzer.Field: Float] = [:] {
+        didSet { renderer?.audio.overrides = audioOverrides }
+    }
+    var isRecording = false
+    var recordingStart = Date()
+    @ObservationIgnored var recordingTemp: URL?
+    /// Which file the editor shows.
+    var editorFile: EditorFile = .shader
+    var editorDetached = false
+    var costMapProgress: Double?
+    var summaryState: SummaryState = .idle
+    var findings: [String] = []
+    // The saved versions of the open shader (newest first) and how many changes each actor has made.
+    var history: [VersionInfo] = []
+    var historyCounts: [String: Int] = [:]
+    enum SummaryState {
+        case idle, working
+        case summary(String)
+        case unavailable(String)
+        case failed(String)
+        var isWorking: Bool { if case .working = self { true } else { false } }
+    }
     var gpuMilliseconds = 0.0
     var renderInfo = ""
     /// Set to ask the editor to put the cursor on a line.
@@ -41,6 +83,8 @@ final class ShaderStore {
 
     @ObservationIgnored weak var renderer: ShaderRenderer? {
         didSet {
+            renderer?.audio.source = audioSource
+            renderer?.audio.overrides = audioOverrides
             renderer?.player = player
             player.nowPlaying = renderer?.feed.nowPlaying
             renderer?.onAudio = { [weak self] status, level in
@@ -50,6 +94,10 @@ final class ShaderStore {
                 if abs(level - self.audioLevel) > 0.01 { self.audioLevel = level }
                 let title = self.renderer?.feed.nowPlaying.track.map { "\($0.title) — \($0.artist)" } ?? ""
                 if self.nowPlayingTitle != title { self.nowPlayingTitle = title }
+            }
+            renderer?.onStats = { [weak self] stats in
+                guard let self, stats != self.perf else { return }
+                self.perf = stats
             }
             renderer?.onHealth = { [weak self] health, gpu, info in
                 guard let self else { return }
@@ -106,6 +154,7 @@ final class ShaderStore {
         }
         diskChanged = false
         lastStamp = library.stamp(of: item)
+        refreshHistory()
     }
 
     func newShader() {
@@ -166,12 +215,18 @@ final class ShaderStore {
     }
 
     func save() {
-        guard let item = selected else { return }
+        guard let item = selected, !item.isExample else { return }
         do {
+            // The state on disk is the one before this save: keep it as a version before it is overwritten.
+            let history = ShaderHistory(folder: item.url)
+            if let old = library.read(item) { history.ensureCurrentIsSaved(source: old.source, manifest: old.manifest) }
             try library.write(item, source: source, manifest: manifestJSON)
+            // Saves from the editor within a minute make one version, so typing does not fill the history.
+            history.append(source: source, manifest: manifestJSON, actor: "App", kind: "save", note: trNow("saved in the editor", "im Editor gesichert"), coalesce: 60)
             lastStamp = library.stamp(of: item)
             dirty = false
             diskChanged = false
+            refreshHistory()
         } catch {
             failure = ShaderFailure(message: "could not save: \(error.localizedDescription)", line: 0, column: 0)
         }
@@ -188,13 +243,14 @@ final class ShaderStore {
             let added = manifest.addInferred(from: source)
             let params = manifest.addMissingParams(from: source)
             var parts: [String] = []
-            if movedManifest { parts.append("Manifest aus dem Shadertext übernommen") }
-            if !added.isEmpty { parts.append("automatisch eingeschaltet: " + added.joined(separator: ", ")) }
-            if !params.isEmpty { parts.append("Parameter nicht im Manifest, als Regler 0…1 angelegt: " + params.joined(separator: ", ")) }
+            if movedManifest { parts.append(tr("manifest taken from the shader text", "Manifest aus dem Shadertext übernommen")) }
+            if !added.isEmpty { parts.append(tr("turned on automatically: ", "automatisch eingeschaltet: ") + added.joined(separator: ", ")) }
+            if !params.isEmpty { parts.append(tr("params not in the manifest, made 0…1 sliders: ", "Parameter nicht im Manifest, als Regler 0…1 angelegt: ") + params.joined(separator: ", ")) }
             note = parts.joined(separator: " · ")
             failureInManifest = false
             failure = renderer.setShader(source, manifest: manifest)
             if failure == nil {
+                costMap = nil; showCostMap = false; summaryState = .idle; findings = []
                 var fresh = ParamControl.controls(for: manifest)
                 if keepValues {
                     for i in fresh.indices {
@@ -203,6 +259,7 @@ final class ShaderStore {
                         fresh[i].value = fresh[i].kind == .float ? [min(max(old.value[0], fresh[i].min), fresh[i].max)] : old.value
                     }
                 }
+                runningManifest = manifest
                 controls = fresh
                 renderer.paramSlots = ParamControl.slots(controls)
                 if needsSave { needsSave = false; save() }
@@ -229,5 +286,242 @@ final class ShaderStore {
               object["contract"] != nil else { return nil }
         let code = unfenced(ns.substring(to: m.range.location)).trimmingCharacters(in: .whitespacesAndNewlines)
         return (code + "\n", tail + "\n")
+    }
+
+    // MARK: analysis
+
+    /// Times the preview tile by tile and shows what each part costs.
+    func measureCostMap() {
+        guard let renderer, costMapProgress == nil else { return }
+        costMapProgress = 0
+        Task { @MainActor [weak self] in
+            let map = await renderer.measureCostMap { p in self?.costMapProgress = p }
+            self?.costMapProgress = nil
+            self?.costMap = map
+            self?.showCostMap = map != nil
+        }
+    }
+
+    /// Works out the findings (measured or counted) and has the built-in language model put them in words.
+    func summarize() {
+        guard !summaryState.isWorking else { return }
+        summaryState = .working
+        let uses = (try? ShaderManifest.parse(manifestJSON).uses) ?? []
+        let facts = ShaderFacts.read(source, uses: uses)
+        // Only the size and scale of the picture, not the frame rate and cost that renderInfo also holds.
+        let resolution = renderInfo.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.contains("px") || $0.hasPrefix("scale") }.joined(separator: ", ")
+        let list = PerformanceReport.findings(perf: perf, facts: facts, map: costMap, resolution: resolution)
+        findings = list
+        let name = selected?.name ?? "Shader"
+        Task { @MainActor [weak self] in
+            let outcome = await PerformanceSummary.write(name: name, findings: list)
+            switch outcome {
+            case .summary(let text): self?.summaryState = .summary(text)
+            case .unavailable(let note): self?.summaryState = .unavailable(note)
+            case .failed(let message): self?.summaryState = .failed(message)
+            }
+        }
+    }
+
+    /// CHROMA_ANALYSIS_TEST=1: once the shader runs, measures the cost map, writes the summary and prints both.
+    func runAnalysisSelfTest() {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard let self else { return }
+            self.measureCostMap()
+            while self.costMapProgress != nil { try? await Task.sleep(for: .milliseconds(100)) }
+            if let map = self.costMap {
+                let v = map.perMegapixel
+                var text = "costmap \(map.cols)x\(map.rows) on \(map.pixelsWide)x\(map.pixelsHigh) px, ms/MP min %.2f median %.2f max %.2f\n"
+                    .replacingOccurrences(of: "%.2f", with: "X")
+                text = String(format: "costmap %dx%d on %dx%d px, ms per megapixel: min %.2f median %.2f max %.2f (hottest: %@)\n",
+                              map.cols, map.rows, map.pixelsWide, map.pixelsHigh, v.min() ?? 0, map.median, v.max() ?? 0,
+                              map.hottestIndex.map { map.regionName($0) } ?? "-")
+                for r in 0..<map.rows {
+                    text += (0..<map.cols).map { String(format: "%5.2f", v[r * map.cols + $0]) }.joined(separator: " ") + "\n"
+                }
+                fputs(text, stderr)
+            } else {
+                fputs("costmap: nothing measured\n", stderr)
+            }
+            self.summarize()
+            while self.summaryState.isWorking { try? await Task.sleep(for: .milliseconds(100)) }
+            fputs("perf: live \(self.perf.liveMs) ms, full clock \(String(describing: self.perf.fullClockMs)) ms, slowest \(self.perf.slowestMs) ms, fps \(self.perf.fps)\n", stderr)
+            fputs("findings:\n" + self.findings.map { "  - " + $0 }.joined(separator: "\n") + "\n", stderr)
+            switch self.summaryState {
+            case .summary(let t): fputs("SUMMARY: \(t)\n", stderr)
+            case .unavailable(let n): fputs("SUMMARY unavailable: \(n)\n", stderr)
+            case .failed(let m): fputs("SUMMARY failed: \(m)\n", stderr)
+            default: break
+            }
+        }
+    }
+}
+
+extension ShaderStore {
+    /// The parameters as the manifest defines them.
+    var defaultControls: [ParamControl] { runningManifest.map { ParamControl.controls(for: $0) } ?? [] }
+
+    var paramsAtDefault: Bool {
+        let d = defaultControls
+        return d.count == controls.count && zip(d, controls).allSatisfy { $0.id == $1.id && $0.value == $1.value }
+    }
+
+    /// Puts every parameter back to the default in the manifest.
+    func resetParams() {
+        let d = defaultControls
+        if !d.isEmpty { controls = d }
+    }
+}
+
+extension ShaderStore {
+    /// Renames a shader's folder (its versions come along) and returns the new name.
+    @discardableResult
+    func renameShader(_ item: ShaderItem, to newName: String) throws -> String {
+        let clean = newName.components(separatedBy: CharacterSet(charactersIn: "/:\\")).joined(separator: "-").trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { throw AgentError.message("The new name is empty.") }
+        if clean == item.name { return clean }
+        let target = item.url.deletingLastPathComponent().appendingPathComponent(clean, isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: target.path) else { throw AgentError.message("There is already a shader called “\(clean)”.") }
+        guard !item.isExample else { throw AgentError.readOnlyExample(item.name) }
+        let wasOpen = item == selected
+        if wasOpen && dirty { save() }
+        try FileManager.default.moveItem(at: item.url, to: target)
+        library.scan()
+        if wasOpen, let moved = library.item(named: clean) { select(moved) }
+        return clean
+    }
+
+    /// Moves a shader to the Trash (it can be taken back from there).
+    func trashShader(_ item: ShaderItem) throws {
+        guard !item.isExample else { throw AgentError.readOnlyExample(item.name) }
+        let wasOpen = item == selected
+        try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+        library.scan()
+        if wasOpen, let first = library.items.first { select(first) }
+    }
+}
+
+extension ShaderStore {
+    /// An editable copy of a shader (an example, say) among your own shaders, opened in the app.
+    @discardableResult
+    func duplicateToOwn(_ item: ShaderItem) throws -> ShaderItem {
+        guard let files = library.read(item) else { throw AgentError.message("Could not read “\(item.name)”.") }
+        let copy = try library.create(name: tr("\(item.name) copy", "\(item.name) Kopie"), manifest: files.manifest, source: files.source)
+        select(copy)
+        return copy
+    }
+}
+
+extension ShaderStore {
+    /// The whole text of the file the editor shows.
+    var currentFileText: String { editorFile == .shader ? source : manifestJSON }
+
+    func copyCurrentFile() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(currentFileText, forType: .string)
+    }
+
+    /// Saves a PNG of the preview, in full size, where the user chooses.
+    func saveSnapshot() {
+        guard let renderer else { return }
+        let name = selected?.name ?? "Shader"
+        Task { @MainActor in
+            guard let png = await renderer.capturePreview(maxWidth: .max) else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.png]
+            panel.nameFieldStringValue = "\(name).png"
+            panel.directoryURL = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+            if panel.runModal() == .OK, let url = panel.url { try? png.write(to: url) }
+        }
+    }
+
+    func resetTilt() { player.tilt = .zero }
+}
+
+extension ShaderStore {
+    /// Asks for an audio file and plays it as the sound the shaders hear.
+    func chooseAudioFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.audio]
+        panel.allowsMultipleSelection = false
+        panel.message = tr("Choose an audio file for the shaders to listen to", "Eine Audiodatei wählen, auf die die Shader hören")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        _ = try? playAudioFile(url)
+    }
+
+    @discardableResult
+    func playAudioFile(_ url: URL) throws -> String {
+        guard let player = renderer?.audio.filePlayer else { throw AgentError.message("The preview is not running.") }
+        try player.load(url)
+        audioSource = .file
+        try player.play()
+        audioFileName = player.name
+        audioFilePlaying = player.isPlaying
+        return player.name
+    }
+
+    func toggleAudioFile() {
+        guard let player = renderer?.audio.filePlayer else { return }
+        if player.isPlaying { player.pause() } else { try? player.play() }
+        audioFilePlaying = player.isPlaying
+    }
+
+    func releaseOverrides() { audioOverrides = [:] }
+}
+
+extension ShaderStore {
+    func toggleRecording() { isRecording ? stopRecording() : startRecording() }
+
+    /// Starts recording the preview (and the sound) to a temporary file; stopping asks where to keep it.
+    func startRecording() {
+        guard let renderer, !isRecording, failure == nil else { return }
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("chroma-\(UUID().uuidString).mp4")
+        guard renderer.startRecording(to: temp) else { return }
+        recordingTemp = temp
+        recordingStart = Date()
+        isRecording = true
+    }
+
+    func stopRecording() {
+        guard isRecording, let renderer else { return }
+        let name = selected?.name ?? "Shader"
+        renderer.stopRecording { [self] ok in
+            isRecording = false
+            guard let temp = recordingTemp else { return }
+            recordingTemp = nil
+            guard ok else { try? FileManager.default.removeItem(at: temp); return }
+            let movies = (FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory)
+                .appendingPathComponent("Chroma", isDirectory: true)
+            try? FileManager.default.createDirectory(at: movies, withIntermediateDirectories: true)
+            let stamp = DateFormatter()
+            stamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.mpeg4Movie]
+            panel.directoryURL = movies
+            panel.nameFieldStringValue = "\(name) \(stamp.string(from: Date())).mp4"
+            if panel.runModal() == .OK, let url = panel.url {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.moveItem(at: temp, to: url)
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } else {
+                try? FileManager.default.removeItem(at: temp)
+            }
+        }
+    }
+
+    /// Records for a number of seconds straight to `url` (no questions asked): for agents and tests.
+    func record(seconds: Double, to url: URL) async -> Bool {
+        guard let renderer, !isRecording, failure == nil, renderer.startRecording(to: url) else { return false }
+        isRecording = true
+        recordingStart = Date()
+        try? await Task.sleep(for: .seconds(seconds))
+        return await withCheckedContinuation { c in
+            renderer.stopRecording { ok in
+                self.isRecording = false
+                c.resume(returning: ok)
+            }
+        }
     }
 }

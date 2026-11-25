@@ -26,6 +26,8 @@ final class Governor {
     /// when it has little to do, so the live times of a cheap shader look several times too high; deciding by those
     /// would cut the frame rate of a shader that has plenty of room, which slows the GPU further. nil until measured.
     private(set) var baseCost: Double?
+    /// While true (recording) the frame rate and size are left as they are.
+    var frozen = false
 
     private var manifestFPS = 60
     private var frames = 0
@@ -60,7 +62,7 @@ final class Governor {
         recent.append(gpuTime)
         if recent.count > 8 { recent.removeFirst() }
         gpuAverage = frames <= 1 ? gpuTime : gpuAverage + (gpuTime - gpuAverage) * 0.1
-        guard frames > 30 else { return false }          // the first frames compile and warm up
+        guard !frozen, frames > 30 else { return false }          // the first frames compile and warm up
 
         let cost = baseCost ?? gpuAverage
         let budget = 0.4 / Double(fps)

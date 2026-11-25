@@ -4,9 +4,14 @@ import Observation
 struct ShaderItem: Identifiable, Hashable {
     var name: String                 // the folder's name
     var url: URL
-    var id: String { name }
-    var sourceURL: URL { url.appendingPathComponent("shader.wgsl") }
-    var manifestURL: URL { url.appendingPathComponent("manifest.json") }
+    /// For an example that comes with the app: where its two files are (inside the app, read-only).
+    var fixedSource: URL?
+    var fixedManifest: URL?
+    var id: String { isExample ? "example:" + name : name }
+    var sourceURL: URL { fixedSource ?? url.appendingPathComponent("shader.wgsl") }
+    var manifestURL: URL { fixedManifest ?? url.appendingPathComponent("manifest.json") }
+    /// One of the shaders that come with the app (listed apart from your own, and not editable).
+    var isExample: Bool { fixedSource != nil }
 }
 
 /// The shaders in ~/Library/Application Support/Chroma Shader Engine/Shaders: one folder each, with
@@ -21,25 +26,29 @@ final class ShaderLibrary {
         root = base.appendingPathComponent("Chroma Shader Engine/Shaders", isDirectory: true)
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         scan()
-        seedBuiltIns()
+        removeSeededCopies()
     }
 
-    /// Puts the built-in shaders in the folder. Each one is put there once: a shader that was removed on purpose stays
-    /// removed, and a new built-in shows up the next time the app starts.
-    private func seedBuiltIns() {
-        let key = "seededShaders"
-        var seeded = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
-        if UserDefaults.standard.stringArray(forKey: key) == nil, !items.isEmpty {
-            // A folder that was filled before this list existed: what was built in then counts as put there.
-            seeded = ["Breath", "Ripples", "Counters", "Now Playing", "Player Glow"]
+    /// Older versions copied the built-in shaders into the folder. Now they come with the app, so a copy that was never
+    /// changed is moved to the Trash (once): a copy you edited stays, as your own shader.
+    private func removeSeededCopies() {
+        let key = "examplesBundled"
+        guard !UserDefaults.standard.bool(forKey: key), !Examples.all.isEmpty else { return }
+        func plain(_ manifest: String) -> NSDictionary? {
+            guard let d = manifest.data(using: .utf8),
+                  var o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return nil }
+            o["name"] = nil
+            return o as NSDictionary
         }
         for e in Examples.all {
             let name = Self.folderName(for: e)
-            guard !seeded.contains(name) else { continue }
-            if item(named: name) == nil { _ = try? create(name: name, manifest: e.manifest, source: e.source) }
-            seeded.insert(name)
+            for candidate in Set([name, name.replacingOccurrences(of: " (by JSTR)", with: "")]) {
+                guard let item = items.first(where: { !$0.isExample && $0.name == candidate }), let files = read(item),
+                      files.source == e.source, plain(files.manifest) == plain(e.manifest) else { continue }
+                try? FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+            }
         }
-        UserDefaults.standard.set(Array(seeded), forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
         scan()
     }
 
@@ -47,16 +56,26 @@ final class ShaderLibrary {
     @discardableResult
     func scan() -> Bool {
         let urls = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-        let found = urls.filter {
+        let own = urls.filter {
             (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
                 && FileManager.default.fileExists(atPath: $0.appendingPathComponent("shader.wgsl").path)
         }
         .map { ShaderItem(name: $0.lastPathComponent, url: $0) }
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        // Your own shaders first, then the examples that come with the app.
+        let examples = Examples.all.map {
+            ShaderItem(name: Self.folderName(for: $0), url: $0.sourceURL.deletingLastPathComponent(),
+                       fixedSource: $0.sourceURL, fixedManifest: $0.manifestURL)
+        }
+        let found = own + examples
         let changed = found != items
         if changed { items = found }
         return changed
     }
+
+    /// Your own shaders, and the examples that come with the app.
+    var ownItems: [ShaderItem] { items.filter { !$0.isExample } }
+    var exampleItems: [ShaderItem] { items.filter { $0.isExample } }
 
     func item(named name: String) -> ShaderItem? { items.first { $0.name == name } }
 
@@ -74,6 +93,7 @@ final class ShaderLibrary {
     }
 
     func write(_ item: ShaderItem, source: String, manifest: String) throws {
+        guard !item.isExample else { throw AgentError.readOnlyExample(item.name) }
         try source.write(to: item.sourceURL, atomically: true, encoding: .utf8)
         try manifest.write(to: item.manifestURL, atomically: true, encoding: .utf8)
     }
