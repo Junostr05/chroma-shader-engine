@@ -1,3 +1,4 @@
+import MetalKit
 import Foundation
 import AppKit
 import UniformTypeIdentifiers
@@ -80,6 +81,15 @@ final class ShaderStore {
     var renderInfo = ""
     /// Set to ask the editor to put the cursor on a line.
     var jump: (file: EditorFile, line: Int, column: Int)?
+
+    @ObservationIgnored weak var shaderView: MTKView?
+    @ObservationIgnored private let visualizer = Visualizer()
+
+    /// The shader alone on the whole screen (Escape ends it).
+    func toggleVisualizer() {
+        if visualizer.isOn { visualizer.exit() }
+        else if let shaderView, let renderer { visualizer.enter(view: shaderView, renderer: renderer) }
+    }
 
     @ObservationIgnored weak var renderer: ShaderRenderer? {
         didSet {

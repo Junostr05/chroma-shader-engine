@@ -164,6 +164,10 @@ struct PreviewPane: View {
                 .glassButtonStyle()
                 .buttonBorderShape(.circle)
                 .help(store.isRecording ? tr("Stop recording", "Aufnahme beenden") : tr("Record the preview with its sound", "Die Vorschau mit Ton aufnehmen"))
+                Button { store.toggleVisualizer() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                    .glassButtonStyle()
+                    .buttonBorderShape(.circle)
+                    .help(tr("Full screen visualizer (⇧⌘F, Escape to leave)", "Vollbild-Visualizer (⇧⌘F, Escape zum Verlassen)"))
                 if let onDetach {
                     Button(action: onDetach) { Image(systemName: "arrow.up.forward.app") }
                         .glassButtonStyle()

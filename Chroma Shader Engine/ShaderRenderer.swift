@@ -52,6 +52,9 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     let feed = TrackFeed()
     /// The player mockup and the device it stands for (layout, touches, tilt, safe area).
     var player: PlayerModel?
+    /// The full screen visualizer: draws at the view's own size, with no device around it.
+    var fillsScreen = false { didSet { if fillsScreen != oldValue { governor.reset(fps: governor.fps) } } }
+    private var devicePlayer: PlayerModel? { fillsScreen ? nil : player }
     private var uses: Set<String> = []
     private var easedTilt = SIMD2<Float>.zero
     private var easedColors: [SIMD4<Float>] = [CoverAnalysis.none.color0, CoverAnalysis.none.color1, CoverAnalysis.none.color2]
@@ -89,6 +92,8 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     private var fpsWindowStart = CACurrentMediaTime()
     private var measuredFPS = 0.0
     private var pipelineFormat = MTLPixelFormat.bgra8Unorm
+    /// The format of the finished picture: a "previous" shader draws into a float target and is then copied out in the screen's format.
+    private var outputFormat: MTLPixelFormat { usesPrevious ? displayFormat : pipelineFormat }
     /// True while the cost map is timed: normal drawing stops so the timing is not disturbed.
     private var paused = false
     private var costMapRunning = false
@@ -348,6 +353,10 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     /// The pixels the shader draws: the device's points at its screen scale, times the manifest's `scale` (a share of
     /// the screen's pixels) and the governor's cut. Without a device, the view's own size.
     private func desiredDrawableSize(_ view: MTKView) -> CGSize {
+        if fillsScreen {
+            let k = (view.window?.backingScaleFactor ?? 2) * CGFloat(manifestScale * governor.scaleFactor)
+            return CGSize(width: max((view.bounds.width * k).rounded(), 64), height: max((view.bounds.height * k).rounded(), 64))
+        }
         guard let player else { return view.drawableSize }
         let k = player.profile.nativeScale * CGFloat(manifestScale * governor.scaleFactor)
         return CGSize(width: max((player.pointsSize.width * k).rounded(), 64), height: max((player.pointsSize.height * k).rounded(), 64))
@@ -392,7 +401,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         var captureWaiter: CheckedContinuation<Data?, Never>?
         if let waiter = captureWaiter0 {
             captureWaiter0 = nil
-            let cd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pipelineFormat, width: Int(view.drawableSize.width),
+            let cd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: outputFormat, width: Int(view.drawableSize.width),
                                                               height: Int(view.drawableSize.height), mipmapped: false)
             cd.usage = [.renderTarget]
             cd.storageMode = .shared
@@ -428,10 +437,10 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         }
         updateSound(spectrum: heard.spectrum, wave: heard.wave)
         let tAudio = CACurrentMediaTime()
-        let pf = player?.frameData(now: now, deltaTime: dt) ?? PlayerFrame()
+        let pf = devicePlayer?.frameData(now: now, deltaTime: dt) ?? PlayerFrame()
         let tPlayer = CACurrentMediaTime()
         // Points are the device's: the drawn area is that many pixels across.
-        let ppp: Float = player.map { Float(view.drawableSize.width / $0.pointsSize.width) } ?? Float(view.window?.backingScaleFactor ?? 2)
+        let ppp: Float = devicePlayer.map { Float(view.drawableSize.width / $0.pointsSize.width) } ?? Float(view.window?.backingScaleFactor ?? 2)
         let track = feed.update(deltaTime: dt, heard: heard, pixelsPerPoint: CGFloat(ppp), resolution: view.drawableSize)
         upload(track)
         let tTrack = CACurrentMediaTime()
@@ -450,8 +459,8 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         // Recording: the picture goes into an offscreen texture first, then to the screen, and is read back from there.
         var recordTexture: MTLTexture?
         if let rec = recorder, captureTexture == nil, (width & ~1) == rec.width, (height & ~1) == rec.height, blitPipeline != nil {
-            if recordTextures.count != 3 || recordTextures[0].width != width || recordTextures[0].height != height {
-                let rd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pipelineFormat, width: width, height: height, mipmapped: false)
+            if recordTextures.count != 3 || recordTextures[0].width != width || recordTextures[0].height != height || recordTextures[0].pixelFormat != outputFormat {
+                let rd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: outputFormat, width: width, height: height, mipmapped: false)
                 rd.usage = [.renderTarget, .shaderRead]
                 rd.storageMode = .shared
                 recordTextures = (0..<3).compactMap { _ in device.makeTexture(descriptor: rd) }
@@ -507,7 +516,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             }
         }
         if let captureTexture, let captureWaiter {
-            let format = pipelineFormat
+            let format = outputFormat
             let maxWidth = captureMaxWidth
             commands.addCompletedHandler { cb in
                 captureWaiter.resume(returning: cb.status == .error ? nil : ShaderRenderer.pngData(of: captureTexture, format: format, maxWidth: maxWidth))

@@ -47,6 +47,9 @@ struct AppCommands: Commands {
         }
         CommandGroup(after: .sidebar) {
             Divider()
+            Button(tr("Full Screen Visualizer", "Vollbild-Visualizer")) { store.toggleVisualizer() }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(!hasShader)
             Toggle(tr("Show Editor", "Editor zeigen"), isOn: $showEditor)
                 .keyboardShortcut("e", modifiers: [.command, .option])
             Toggle(tr("Show Inspector", "Informationen zeigen"), isOn: $showInspector)
