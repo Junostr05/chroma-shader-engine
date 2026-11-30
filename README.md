@@ -88,3 +88,7 @@ cargo test --manifest-path naga-bridge/Cargo.toml
 | `naga-bridge/` | Rust library that turns WGSL into Metal Shading Language |
 | `docs/` | Shader contract and design notes |
 | `tools/` | App icon script |
+
+## Credits
+
+This app exists because of **Chroma**. The shaders written here are for the Chroma project: the shader contract and its documentation come from Chroma, and the preview imitates Chroma's player and tab bar. All credit for them goes to the Chroma project.
