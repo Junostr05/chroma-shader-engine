@@ -91,4 +91,4 @@ cargo test --manifest-path naga-bridge/Cargo.toml
 
 ## Credits
 
-This app exists because of **Chroma**. The shaders written here are for the Chroma project: the shader contract and its documentation come from Chroma, and the preview imitates Chroma's player and tab bar. All credit for them goes to the Chroma project.
+This app exists because of **[Chroma](https://chroma.pw)**. The shaders written here are for the Chroma project: the shader contract and its documentation come from Chroma, and the preview imitates Chroma's player and tab bar. All credit for them goes to the Chroma project.
