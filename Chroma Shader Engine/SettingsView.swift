@@ -11,7 +11,7 @@ struct SettingsView: View {
 
     private static var sections: [(title: String, icon: String)] {
         [(tr("General", "Allgemein"), "gearshape"), (tr("Agents", "Agenten"), "point.3.connected.trianglepath.dotted"),
-         (tr("Documentation", "Dokumentation"), "doc.text")]
+         (tr("Documentation", "Dokumentation"), "doc.text"), (tr("My Preferences", "Meine Vorlieben"), "heart.text.square")]
     }
 
     var body: some View {
@@ -34,6 +34,7 @@ struct SettingsView: View {
                         switch tab {
                         case 1: ScrollView { AgentsView(store: store, mcp: mcp) }
                         case 2: DocsPane()
+                        case 3: PreferencesPane()
                         default: InfoPane(store: store, mcp: mcp)
                         }
                     }
@@ -149,6 +150,58 @@ private struct DocsPane: View {
         let kb = Double(text.utf8.count) / 1024
         let when = ChromaDocs.updatedAt.map { tr(" · changed ", " · geändert ") + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
         return String(format: "%@ · %.1f KB", ChromaDocs.isCustom ? tr("custom version", "eigene Fassung") : tr("built in", "eingebaut"), kb) + when + (dirty ? tr(" · unsaved", " · ungesichert") : "")
+    }
+}
+
+/// Free text with the user's own wishes, given to every agent along with the documentation.
+private struct PreferencesPane: View {
+    @State private var text = ChromaPreferences.current
+    @State private var saved = ChromaPreferences.current
+    @State private var info = ""
+
+    private var dirty: Bool { text != saved }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(tr("Your own wishes for every shader: style, colours, what to avoid, how to work. Paste text here, for example the contents of a Markdown file. Agents get it together with the documentation.",
+                    "Deine eigenen Wünsche für jeden Shader: Stil, Farben, was vermieden werden soll, wie gearbeitet wird. Füge hier Text ein, zum Beispiel den Inhalt einer Markdown-Datei. Agenten bekommen ihn zusammen mit der Dokumentation."))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $text)
+                .font(.system(.caption, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            HStack {
+                Button(tr("Paste from Clipboard", "Aus Zwischenablage einfügen")) {
+                    // Added at the end, so a second paste does not throw away the first.
+                    if let s = NSPasteboard.general.string(forType: .string), !s.isEmpty {
+                        text = text.isEmpty ? s : text + "\n\n" + s
+                    }
+                }
+                Button(tr("Clear", "Leeren")) { text = "" }
+                    .disabled(text.isEmpty)
+                Spacer()
+                Text(info.isEmpty ? status : info).font(.caption).foregroundStyle(.secondary)
+                Button(tr("Save", "Sichern")) { save() }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(!dirty)
+            }
+        }
+        .padding(16)
+        .onChange(of: text) { _, _ in if dirty { info = "" } }
+        // Leaving the page (another section, Done) keeps what was typed.
+        .onDisappear { if dirty { ChromaPreferences.save(text) } }
+    }
+
+    private func save() {
+        ChromaPreferences.save(text)
+        saved = text
+        info = tr("Saved. New sessions get it; open ones can call get_reference.", "Gesichert. Neue Sitzungen bekommen es; offene können get_reference aufrufen.")
+    }
+
+    private var status: String {
+        if text.isEmpty { return tr("empty", "leer") }
+        return String(format: "%.1f KB", Double(text.utf8.count) / 1024) + (dirty ? tr(" · unsaved", " · ungesichert") : "")
     }
 }
 

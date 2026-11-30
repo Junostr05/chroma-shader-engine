@@ -436,7 +436,7 @@ enum MCPMore {
     }
 
     static func readResource(_ uri: String, _ store: ShaderStore?) -> String? {
-        if uri == "chroma://docs/shader-contract" { return ChromaDocs.current }
+        if uri == "chroma://docs/shader-contract" { return MCPTools.reference }
         let prefix = "chroma://shader/"
         guard uri.hasPrefix(prefix), let store, let name = String(uri.dropFirst(prefix.count)).removingPercentEncoding,
               let item = store.library.item(named: name), let f = try? store.currentFiles(of: item) else { return nil }

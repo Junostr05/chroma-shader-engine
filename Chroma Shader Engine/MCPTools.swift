@@ -5,7 +5,15 @@ import Foundation
 enum MCPTools {
     typealias Outcome = (content: [[String: Any]], isError: Bool)
 
-    static var instructions: String { intro + "\n\n# Chroma shader documentation (complete)\n\n" + ChromaDocs.current }
+    static var instructions: String {
+        [intro, ChromaPreferences.section, "# Chroma shader documentation (complete)\n\n" + ChromaDocs.current]
+            .filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    /// What get_reference and the documentation resource return: the user's preferences, then the documentation.
+    static var reference: String {
+        [ChromaPreferences.section, ChromaDocs.current].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
 
     private static let intro = """
     Chroma Shader Engine runs audio-reactive WGSL shaders (the Chroma shader contract) on a Mac. Each shader is a folder with \
@@ -32,7 +40,7 @@ enum MCPTools {
 
     private static let base: [[String: Any]] = [
         tool("get_reference", "Chroma shader contract reference",
-             "The complete Chroma shader documentation (the same text that came with the connection): function, frame inputs, helpers, manifest, libraries, params, rules.",
+             "The user's personal preferences (if any) and the complete Chroma shader documentation (the same text that came with the connection): function, frame inputs, helpers, manifest, libraries, params, rules.",
              schema([:]), readOnly: true),
         tool("list_shaders", "List shaders",
              "Lists the shaders in the library with their number of saved versions and of changes made, and which one is open in the app.",
@@ -103,7 +111,7 @@ enum MCPTools {
     static func call(_ name: String, arguments a: [String: Any], actor: String, store: ShaderStore) async -> Outcome {
         do {
             switch name {
-            case "get_reference": return text(ChromaDocs.current)
+            case "get_reference": return text(reference)
             case "list_shaders": return text(listShaders(store))
             case "read_shader": return text(try readShader(a, store))
             case "write_shader":
