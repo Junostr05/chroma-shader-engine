@@ -74,7 +74,7 @@ enum MCPMore {
                       MCPTools.schema(["values": ["type": "object", "description": "{ field: number, … }"],
                                        "release": MCPTools.bool("Give up all overrides first.")])),
         MCPTools.tool("record_preview", "Record the preview to a video file",
-                      "Records the running preview and its sound to an MP4 (H.264 or H.265 + AAC) for the given number of seconds (1…60, default 5) and returns the file's path, picture size, bit rate and frame rate. resolution is the shorter side in pixels (default: the user's setting, normally 1440p); codec h265 makes smaller files (default: the user's setting, normally h264).",
+                      "Records the running preview and its sound to an MP4 (H.264 or H.265 + AAC) for the given number of seconds (1…60, default 5) and returns the file's path, picture size, bit rate and frame rate. resolution is the shorter side in pixels (default: the user's setting, normally 1080p); codec h265 makes smaller files (default: the user's setting, normally h265).",
                       MCPTools.schema(["seconds": num("1…60, default 5."), "path": MCPTools.string("Where to write it (default: a file in ~/Movies/Chroma)."),
                                        "resolution": ["type": "string", "enum": ["720p", "1080p", "1440p"]],
                                        "codec": ["type": "string", "enum": ["h264", "h265"]]])),

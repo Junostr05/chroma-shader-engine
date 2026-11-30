@@ -49,8 +49,8 @@ struct SettingsView: View {
 }
 
 private struct InfoPane: View {
-    @AppStorage(RecordResolution.key) private var recordResolution = RecordResolution.p1440.rawValue
-    @AppStorage(RecordCodec.key) private var recordCodec = RecordCodec.h264.rawValue
+    @AppStorage(RecordResolution.key) private var recordResolution = RecordResolution.p1080.rawValue
+    @AppStorage(RecordCodec.key) private var recordCodec = RecordCodec.hevc.rawValue
     let store: ShaderStore
     let mcp: MCPService
     @State private var converterTick = 0

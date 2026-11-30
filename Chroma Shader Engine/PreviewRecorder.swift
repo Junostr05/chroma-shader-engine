@@ -10,7 +10,7 @@ nonisolated enum RecordResolution: Int, CaseIterable, Identifiable {
 
     static let key = "recordResolution"
     static var current: RecordResolution {
-        RecordResolution(rawValue: UserDefaults.standard.integer(forKey: key)) ?? .p1440
+        RecordResolution(rawValue: UserDefaults.standard.integer(forKey: key)) ?? .p1080
     }
 
     var id: Int { rawValue }
@@ -38,7 +38,7 @@ nonisolated enum RecordCodec: String, CaseIterable, Identifiable {
 
     static let key = "recordCodec"
     static var current: RecordCodec {
-        UserDefaults.standard.string(forKey: key).flatMap(RecordCodec.init) ?? .h264
+        UserDefaults.standard.string(forKey: key).flatMap(RecordCodec.init) ?? .hevc
     }
 
     var id: String { rawValue }
@@ -64,6 +64,7 @@ nonisolated final class PreviewRecorder: @unchecked Sendable {
     private let queue = DispatchQueue(label: "chroma.record")
     private var firstFrame: Double?
     private var audioWritten = 0
+    private var pending: [Float] = []
     private(set) var frames = 0
     private var failed = false
     private var halves: [UInt16] = []
@@ -153,10 +154,14 @@ nonisolated final class PreviewRecorder: @unchecked Sendable {
     }
 
     /// Mono samples that were heard since the last call (at the sample rate given when the recorder was made).
-    func appendAudio(_ samples: [Float]) {
-        guard !samples.isEmpty else { return }
+    func appendAudio(_ new: [Float]) {
+        guard !new.isEmpty else { return }
         queue.sync {
-            guard !failed, firstFrame != nil, let audio, audio.isReadyForMoreMediaData, writer.status == .writing else { return }
+            guard !failed, firstFrame != nil, let audio, writer.status == .writing else { return }
+            // Samples the encoder has no room for yet wait for the next call: leaving them out would shorten the sound.
+            pending += new
+            guard audio.isReadyForMoreMediaData else { return }
+            let samples = pending
             var asbd = AudioStreamBasicDescription(
                 mSampleRate: audioRate, mFormatID: kAudioFormatLinearPCM,
                 mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 4, mFramesPerPacket: 1,
@@ -177,7 +182,7 @@ nonisolated final class PreviewRecorder: @unchecked Sendable {
                                                                        sampleCount: samples.count, presentationTimeStamp: pts,
                                                                        packetDescriptions: nil, sampleBufferOut: &sample) == noErr,
                   let sample else { return }
-            if audio.append(sample) { audioWritten += samples.count }
+            if audio.append(sample) { audioWritten += samples.count; pending = [] }
         }
     }
 

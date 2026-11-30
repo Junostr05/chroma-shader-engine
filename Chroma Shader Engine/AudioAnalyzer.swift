@@ -198,11 +198,10 @@ final class AudioAnalyzer {
     var captureRate: Double { capture.sampleRate }
     /// The samples that arrived since the last call (for the recording), or none when the sound is the synthetic test signal.
     func takeRecordedSamples(restart: Bool = false) -> [Float] {
-        let total = capture.totalSamples
-        defer { recordMark = total }
+        let new = capture.samples(since: recordMark)
+        recordMark = new.mark
         guard !restart, source != .testSignal else { return [] }
-        let n = min(total - recordMark, 16000)
-        return n > 0 ? capture.latest(n) : []
+        return new.samples
     }
 
     func update(deltaTime dt: Float) -> AudioFeatures {

@@ -24,6 +24,7 @@ nonisolated final class AudioCapture: @unchecked Sendable {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
+    private var rateListener: AudioObjectPropertyListenerBlock?
     private let queue = DispatchQueue(label: "chroma.audio", qos: .userInteractive)
     private var scratch = [Float](repeating: 0, count: 16384)
 
@@ -71,9 +72,34 @@ nonisolated final class AudioCapture: @unchecked Sendable {
         guard status == noErr else { stop(); throw CaptureError.status("creating the IO proc", status) }
         status = AudioDeviceStart(aggregateID, procID)
         guard status == noErr else { stop(); throw CaptureError.status("starting the device", status) }
+
+        // The samples arrive at the aggregate device's rate, which is the output device's. The tap's own format can say
+        // something else (48000 with a DAC running at 44100), which would put recordings fast and sharp.
+        followRate()
+        var rate = Self.rateAddress
+        rateListener = { [weak self] _, _ in self?.followRate() }
+        AudioObjectAddPropertyListenerBlock(aggregateID, &rate, queue, rateListener!)
+    }
+
+    private static let rateAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+
+    private func followRate() {
+        var address = Self.rateAddress
+        var rate = 0.0
+        var size = UInt32(MemoryLayout<Double>.size)
+        guard aggregateID != kAudioObjectUnknown,
+              AudioObjectGetPropertyData(aggregateID, &address, 0, nil, &size, &rate) == noErr, rate > 0 else { return }
+        ring.withLock { $0.sampleRate = rate }
     }
 
     func stop() {
+        if let rateListener, aggregateID != kAudioObjectUnknown {
+            var rate = Self.rateAddress
+            AudioObjectRemovePropertyListenerBlock(aggregateID, &rate, queue, rateListener)
+        }
+        rateListener = nil
         if let procID, aggregateID != kAudioObjectUnknown {
             AudioDeviceStop(aggregateID, procID)
             AudioDeviceDestroyIOProcID(aggregateID, procID)
@@ -143,6 +169,20 @@ nonisolated final class AudioCapture: @unchecked Sendable {
                 done += chunk
             }
             r.written += frames
+        }
+    }
+
+    /// Everything that arrived after the first `mark` samples (as far as the ring still holds it), and the new mark.
+    /// Both are taken at once, so nothing is lost or heard twice between two calls.
+    func samples(since mark: Int) -> (samples: [Float], mark: Int) {
+        ring.withLock { r in
+            let cap = r.samples.count
+            let n = max(0, min(r.written - mark, cap))
+            let start = (r.head - n + cap) % cap
+            let first = min(n, cap - start)
+            var out = Array(r.samples[start..<start + first])
+            if first < n { out += r.samples[0..<n - first] }
+            return (out, r.written)
         }
     }
 
