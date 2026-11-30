@@ -163,7 +163,8 @@ struct PreviewPane: View {
                 }
                 .glassButtonStyle()
                 .buttonBorderShape(.circle)
-                .help(store.isRecording ? tr("Stop recording", "Aufnahme beenden") : tr("Record the preview with its sound", "Die Vorschau mit Ton aufnehmen"))
+                .help(store.isRecording ? tr("Stop recording", "Aufnahme beenden") : tr("Record the preview with its sound (right-click for resolution and format)", "Die Vorschau mit Ton aufnehmen (Rechtsklick für Auflösung und Format)"))
+                .contextMenu { RecordSettingsPickers().disabled(store.isRecording) }
                 Button { store.toggleVisualizer() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
                     .glassButtonStyle()
                     .buttonBorderShape(.circle)
@@ -258,6 +259,21 @@ struct RecordingPill: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .glassCapsule()
+        }
+    }
+}
+
+/// The choice of the recording's size and format, for menus.
+struct RecordSettingsPickers: View {
+    @AppStorage(RecordResolution.key) private var resolution = RecordResolution.p1440.rawValue
+    @AppStorage(RecordCodec.key) private var codec = RecordCodec.h264.rawValue
+
+    var body: some View {
+        Picker(tr("Recording Resolution", "Aufnahmeauflösung"), selection: $resolution) {
+            ForEach(RecordResolution.allCases) { Text($0.name).tag($0.rawValue) }
+        }
+        Picker(tr("Video Format", "Videoformat"), selection: $codec) {
+            ForEach(RecordCodec.allCases) { Text($0.name).tag($0.rawValue) }
         }
     }
 }

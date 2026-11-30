@@ -73,6 +73,7 @@ struct AppCommands: Commands {
             Button(store.isRecording ? tr("Stop Recording", "Aufnahme beenden") : tr("Record Preview", "Vorschau aufnehmen")) { store.toggleRecording() }
                 .keyboardShortcut("r", modifiers: [.command, .option])
                 .disabled(!hasShader)
+            RecordSettingsPickers().disabled(store.isRecording)
             Button(tr("Save Snapshot …", "Standbild sichern …")) { store.saveSnapshot() }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
                 .disabled(!hasShader)

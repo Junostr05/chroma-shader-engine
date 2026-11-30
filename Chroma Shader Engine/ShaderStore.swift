@@ -522,8 +522,10 @@ extension ShaderStore {
     }
 
     /// Records for a number of seconds straight to `url` (no questions asked): for agents and tests.
-    func record(seconds: Double, to url: URL) async -> Bool {
-        guard let renderer, !isRecording, failure == nil, renderer.startRecording(to: url) else { return false }
+    func record(seconds: Double, to url: URL, resolution: RecordResolution = .current,
+                codec: RecordCodec = .current) async -> Bool {
+        guard let renderer, !isRecording, failure == nil,
+              renderer.startRecording(to: url, resolution: resolution, codec: codec) else { return false }
         isRecording = true
         recordingStart = Date()
         try? await Task.sleep(for: .seconds(seconds))

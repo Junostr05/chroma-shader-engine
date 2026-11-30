@@ -74,8 +74,10 @@ enum MCPMore {
                       MCPTools.schema(["values": ["type": "object", "description": "{ field: number, … }"],
                                        "release": MCPTools.bool("Give up all overrides first.")])),
         MCPTools.tool("record_preview", "Record the preview to a video file",
-                      "Records the running preview and its sound to an MP4 (H.264 + AAC) for the given number of seconds (1…60, default 5) and returns the file's path and size.",
-                      MCPTools.schema(["seconds": num("1…60, default 5."), "path": MCPTools.string("Where to write it (default: a file in ~/Movies/Chroma).")])),
+                      "Records the running preview and its sound to an MP4 (H.264 or H.265 + AAC) for the given number of seconds (1…60, default 5) and returns the file's path, picture size, bit rate and frame rate. resolution is the shorter side in pixels (default: the user's setting, normally 1440p); codec h265 makes smaller files (default: the user's setting, normally h264).",
+                      MCPTools.schema(["seconds": num("1…60, default 5."), "path": MCPTools.string("Where to write it (default: a file in ~/Movies/Chroma)."),
+                                       "resolution": ["type": "string", "enum": ["720p", "1080p", "1440p"]],
+                                       "codec": ["type": "string", "enum": ["h264", "h265"]]])),
         MCPTools.tool("get_audio_state", "What the shader hears now",
                       "The current level, bass, mid, treble, energy, brightness, beat, tempo and the song that is playing, as the shader's frame fields see them.",
                       MCPTools.schema([:]), readOnly: true),
@@ -313,12 +315,30 @@ enum MCPMore {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             url = dir.appendingPathComponent("agent-\(Int(Date().timeIntervalSince1970)).mp4")
         }
+        var resolution = RecordResolution.current
+        if let wanted = a["resolution"] as? String {
+            guard let r = RecordResolution.allCases.first(where: { $0.name == wanted }) else {
+                return MCPTools.text("resolution must be 720p, 1080p or 1440p.", error: true)
+            }
+            resolution = r
+        }
+        var codec = RecordCodec.current
+        if let wanted = a["codec"] as? String {
+            guard wanted == "h264" || wanted == "h265" else { return MCPTools.text("codec must be h264 or h265.", error: true) }
+            codec = wanted == "h265" ? .hevc : .h264
+        }
         try? FileManager.default.removeItem(at: url)
-        guard await store.record(seconds: seconds, to: url) else {
+        guard await store.record(seconds: seconds, to: url, resolution: resolution, codec: codec) else {
+            try? FileManager.default.removeItem(at: url)
             return MCPTools.text("The recording failed (is a shader running?).", error: true)
         }
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-        return MCPTools.text("Recorded \(Int(seconds)) s to \(url.path) (\(size / 1024) KB).")
+        var details = ""
+        if let r = store.renderer?.lastRecording {
+            details = String(format: " %d × %d px, %.0f Mbit/s target, %.0f frames per second.",
+                             r.width, r.height, Double(r.bitRate) / 1_000_000, Double(r.frames) / seconds)
+        }
+        return MCPTools.text("Recorded \(Int(seconds)) s to \(url.path) (\(size / 1024) KB).\(details)")
     }
 
     private static func setAudioSource(_ a: [String: Any], _ store: ShaderStore) throws -> String {

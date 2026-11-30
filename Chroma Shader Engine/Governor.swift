@@ -29,6 +29,15 @@ final class Governor {
     /// While true (recording) the frame rate and size are left as they are.
     var frozen = false
 
+    /// Ends a freeze and forgets the times measured during it, which belong to another picture size.
+    func thaw() {
+        frozen = false
+        frames = 0
+        gpuAverage = 0
+        recent = []
+        overBudget = 0
+    }
+
     private var manifestFPS = 60
     private var frames = 0
     private var overBudget = 0.0                        // seconds spent over the budget

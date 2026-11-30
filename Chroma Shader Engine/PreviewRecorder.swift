@@ -1,13 +1,60 @@
 import AVFoundation
 import CoreMedia
 import Metal
+import VideoToolbox
 
-/// Writes the preview to an MP4 file: H.264 video from the frames the renderer hands over, and the sound that was heard as
+/// How large a recording is: the number of pixels on the picture's shorter side. While recording, the shader really
+/// draws at this size (nothing is scaled up), whatever the manifest's `scale` says.
+nonisolated enum RecordResolution: Int, CaseIterable, Identifiable {
+    case p720 = 720, p1080 = 1080, p1440 = 1440
+
+    static let key = "recordResolution"
+    static var current: RecordResolution {
+        RecordResolution(rawValue: UserDefaults.standard.integer(forKey: key)) ?? .p1440
+    }
+
+    var id: Int { rawValue }
+    var name: String { "\(rawValue)p" }
+
+    /// The video's size for a picture with the proportions of `base`, both sides even, neither over 4096 (H.264).
+    func size(for base: CGSize) -> CGSize {
+        let short = min(base.width, base.height), long = max(base.width, base.height)
+        guard short > 0 else { return .zero }
+        let k = min(CGFloat(rawValue) / short, 4096 / long)
+        return CGSize(width: CGFloat(Int((base.width * k).rounded()) & ~1), height: CGFloat(Int((base.height * k).rounded()) & ~1))
+    }
+
+    /// Video bits per second: for H.264 0.18 per pixel and frame, which keeps gradients and grain clean, within 12 to
+    /// 60 Mbit/s. H.265 needs about 60 % of that for the same picture.
+    static func bitRate(width: Int, height: Int, fps: Int, codec: RecordCodec) -> Int {
+        let h264 = min(max(Int(Double(width * height * fps) * 0.18), 12_000_000), 60_000_000)
+        return codec == .hevc ? h264 / 10 * 6 : h264
+    }
+}
+
+/// How the video is compressed. H.264 plays everywhere; H.265 (HEVC) makes smaller files.
+nonisolated enum RecordCodec: String, CaseIterable, Identifiable {
+    case h264, hevc
+
+    static let key = "recordCodec"
+    static var current: RecordCodec {
+        UserDefaults.standard.string(forKey: key).flatMap(RecordCodec.init) ?? .h264
+    }
+
+    var id: String { rawValue }
+    var name: String { self == .h264 ? "H.264" : "H.265" }
+}
+
+/// Writes the preview to an MP4 file: H.264 or H.265 video from the frames the renderer hands over, and the sound that was heard as
 /// an AAC track. All calls are safe from any thread.
 nonisolated final class PreviewRecorder: @unchecked Sendable {
     let url: URL
     let width: Int
     let height: Int
+    let bitRate: Int
+    /// Videos are at most this fast: 1440p at 120 frames a second is more than H.264 can hold, and shared files play at 60.
+    static let maxFPS = 60
+    private var lastFrame = -1.0
 
     private let writer: AVAssetWriter
     private let video: AVAssetWriterInput
@@ -22,17 +69,22 @@ nonisolated final class PreviewRecorder: @unchecked Sendable {
     private var halves: [UInt16] = []
 
     /// `width` and `height` are made even, as H.264 needs.
-    init?(url: URL, width: Int, height: Int, audioSampleRate: Double?) {
+    init?(url: URL, width: Int, height: Int, fps: Int, codec: RecordCodec, audioSampleRate: Double?) {
         let w = width & ~1, h = height & ~1
         guard w >= 16, h >= 16, let writer = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return nil }
         self.url = url
         self.width = w
         self.height = h
+        bitRate = RecordResolution.bitRate(width: w, height: h, fps: fps, codec: codec)
         self.writer = writer
         video = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoCodecKey: codec == .hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: w, AVVideoHeightKey: h,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: max(w * h * 6, 4_000_000), AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel],
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: bitRate,
+                AVVideoProfileLevelKey: codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel as String : AVVideoProfileLevelH264HighAutoLevel,
+                AVVideoExpectedSourceFrameRateKey: fps, AVVideoMaxKeyFrameIntervalDurationKey: 2,
+            ],
         ])
         video.expectsMediaDataInRealTime = true
         adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: [
@@ -44,7 +96,7 @@ nonisolated final class PreviewRecorder: @unchecked Sendable {
         writer.add(video)
         if let rate = audioSampleRate {
             let a = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 128_000,
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 192_000,
             ])
             a.expectsMediaDataInRealTime = true
             if writer.canAdd(a) { writer.add(a); audio = a }
@@ -58,6 +110,9 @@ nonisolated final class PreviewRecorder: @unchecked Sendable {
         queue.sync {
             guard !failed, writer.status == .writing, video.isReadyForMoreMediaData,
                   texture.width >= width, texture.height >= height, let pool = adaptor.pixelBufferPool else { return }
+            // A faster preview hands over more frames than the video takes: the ones in between are left out.
+            guard time - lastFrame > 0.75 / Double(Self.maxFPS) else { return }
+            lastFrame = time
             if firstFrame == nil { firstFrame = time }
             var buffer: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let pb = buffer else { return }

@@ -49,6 +49,8 @@ struct SettingsView: View {
 }
 
 private struct InfoPane: View {
+    @AppStorage(RecordResolution.key) private var recordResolution = RecordResolution.p1440.rawValue
+    @AppStorage(RecordCodec.key) private var recordCodec = RecordCodec.h264.rawValue
     let store: ShaderStore
     let mcp: MCPService
     @State private var converterTick = 0
@@ -67,6 +69,21 @@ private struct InfoPane: View {
                     Text("Deutsch").tag("de")
                 }
                 .pickerStyle(.segmented)
+            }
+            Section {
+                Picker(tr("Resolution", "Auflösung"), selection: $recordResolution) {
+                    ForEach(RecordResolution.allCases) { Text($0.name).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                Picker(tr("Video format", "Videoformat"), selection: $recordCodec) {
+                    ForEach(RecordCodec.allCases) { Text($0.name).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text(tr("Recording", "Aufnahme"))
+            } footer: {
+                Text(tr("The pixels on the video's shorter side. The shader draws at this size while recording, so a heavy shader may record with fewer frames at 1440p. Higher sizes make larger files. H.265 files are smaller; H.264 plays everywhere.",
+                        "Die Pixel auf der kürzeren Seite des Videos. Der Shader zeichnet beim Aufnehmen in dieser Größe, ein aufwendiger Shader schafft bei 1440p also eventuell weniger Bilder. Größere Auflösungen ergeben größere Dateien. H.265-Dateien sind kleiner, H.264 läuft überall."))
             }
             Section {
                 ForEach(ShaderConverter.allCases) { converter in

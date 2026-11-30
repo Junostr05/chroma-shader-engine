@@ -1,5 +1,6 @@
 import ImageIO
 import MetalKit
+import MetalPerformanceShaders
 
 struct ShaderFailure: Equatable {
     var message: String
@@ -285,8 +286,16 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
         d.usage = [.renderTarget, .shaderRead]
         d.storageMode = .private
+        // Still holding targets of another size means no restart was asked for: the last picture is scaled into the new ones.
+        let last = targets.count == 2 ? targets[1 - current] : nil
         targets = (0..<2).compactMap { _ in device.makeTexture(descriptor: d) }
-        for t in targets {            // blank both: "what this shader returned last frame" is 0 at frame 0
+        if let last, targets.count == 2 {
+            d.usage = [.renderTarget, .shaderRead, .shaderWrite]
+            targets = (0..<2).compactMap { _ in device.makeTexture(descriptor: d) }
+            let scaler = MPSImageBilinearScale(device: device)
+            for t in targets { scaler.encode(commandBuffer: cb, sourceTexture: last, destinationTexture: t) }
+        }
+        for t in targets where last == nil {            // blank both: "what this shader returned last frame" is 0 at frame 0
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = t
             pass.colorAttachments[0].loadAction = .clear
@@ -348,11 +357,15 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
 
     // MARK: MTKViewDelegate
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { restartFrames() }
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        // Starting or ending a recording changes the size too: the shader carries on there, trails and state and all.
+        if !resizingForRecording { restartFrames() }
+    }
 
     /// The pixels the shader draws: the device's points at its screen scale, times the manifest's `scale` (a share of
     /// the screen's pixels) and the governor's cut. Without a device, the view's own size.
     private func desiredDrawableSize(_ view: MTKView) -> CGSize {
+        if let recordingSize { return recordingSize }      // recording draws at the video's own size
         if fillsScreen {
             let k = (view.window?.backingScaleFactor ?? 2) * CGFloat(manifestScale * governor.scaleFactor)
             return CGSize(width: max((view.bounds.width * k).rounded(), 64), height: max((view.bounds.height * k).rounded(), 64))
@@ -393,6 +406,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             view.drawableSize = wanted
             return
         }
+        resizingForRecording = false
         guard let pipeline, let drawable = view.currentDrawable, var display = view.currentRenderPassDescriptor,
               let commands = queue.makeCommandBuffer() else { return }
         let screenDescriptor = display          // the real screen, which `display` may be swapped away from
@@ -440,7 +454,9 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         let pf = devicePlayer?.frameData(now: now, deltaTime: dt) ?? PlayerFrame()
         let tPlayer = CACurrentMediaTime()
         // Points are the device's: the drawn area is that many pixels across.
-        let ppp: Float = devicePlayer.map { Float(view.drawableSize.width / $0.pointsSize.width) } ?? Float(view.window?.backingScaleFactor ?? 2)
+        let ppp: Float = devicePlayer.map { Float(view.drawableSize.width / $0.pointsSize.width) }
+            ?? (recordingSize != nil && view.bounds.width > 0 ? Float(view.drawableSize.width / view.bounds.width)
+                : Float(view.window?.backingScaleFactor ?? 2))
         let track = feed.update(deltaTime: dt, heard: heard, pixelsPerPoint: CGFloat(ppp), resolution: view.drawableSize)
         upload(track)
         let tTrack = CACurrentMediaTime()
@@ -478,7 +494,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         }
 
         runBenchmarkIfAsked(view)
-        calibrateIfNeeded(view)
+        if recorder == nil { calibrateIfNeeded(view) }        // the recording's size says nothing about the preview's
         guard encode(into: commands, display: display) else { captureWaiter?.resume(returning: nil); return }
         if let recordTexture, let rec = recorder, let blitPipeline,
            let out = commands.makeRenderCommandEncoder(descriptor: screenDescriptor) {
@@ -629,13 +645,22 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     private var recordTextures: [MTLTexture] = []
     private var recordBGRA: [MTLTexture] = []
     private var recordIndex = 0
+    private var recordingSize: CGSize?
+    private var resizingForRecording = false
+    /// What the last finished recording was: size, bit rate and the frames that made it into the file.
+    private(set) var lastRecording: (width: Int, height: Int, bitRate: Int, frames: Int)?
 
     /// Starts writing the preview (and the sound) to `url`. False when the file cannot be made.
-    func startRecording(to url: URL) -> Bool {
+    func startRecording(to url: URL, resolution: RecordResolution = .current, codec: RecordCodec = .current) -> Bool {
         guard recorder == nil, let view else { return false }
         let withAudio = audio.source != .testSignal
-        guard let rec = PreviewRecorder(url: url, width: Int(view.drawableSize.width), height: Int(view.drawableSize.height),
-                                        audioSampleRate: withAudio ? audio.captureRate : nil) else { return false }
+        let size = resolution.size(for: devicePlayer?.pointsSize ?? view.bounds.size)
+        guard let rec = PreviewRecorder(url: url, width: Int(size.width), height: Int(size.height), fps: min(governor.fps, PreviewRecorder.maxFPS),
+                                        codec: codec, audioSampleRate: withAudio ? audio.captureRate : nil) else { return false }
+        recordingSize = size
+        resizingForRecording = true
+        // A faster preview would only draw frames the video leaves out, at the video's large size.
+        view.preferredFramesPerSecond = min(governor.fps, PreviewRecorder.maxFPS)
         _ = audio.takeRecordedSamples(restart: true)
         governor.frozen = true
         recorder = rec
@@ -646,10 +671,18 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     func stopRecording(_ done: @escaping @MainActor (Bool) -> Void) {
         guard let rec = recorder else { done(false); return }
         recorder = nil
-        governor.frozen = false
+        recordingSize = nil
+        resizingForRecording = true
+        governor.thaw()
+        view?.preferredFramesPerSecond = governor.fps
         recordTextures = []
         recordBGRA = []
-        rec.finish { ok in Task { @MainActor in done(ok) } }
+        rec.finish { [weak self] ok in
+            Task { @MainActor in
+                self?.lastRecording = (rec.width, rec.height, rec.bitRate, rec.frames)
+                done(ok)
+            }
+        }
     }
 
     /// What the shaders heard in the last frame.
