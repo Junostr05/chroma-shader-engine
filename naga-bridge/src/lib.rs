@@ -53,6 +53,10 @@ fn parse_config(text: &str) -> Result<compile::Config, String> {
             ["label", id] => config.labels.push(id.to_string()),
             ["converter", "spirvcross"] => config.converter = compile::Converter::SpirvCross,
             ["converter", _] => {}
+            ["kind", "bar"] => { config.bar.get_or_insert_with(Default::default); }
+            ["kind", _] => {}
+            ["layer", name] => config.bar.get_or_insert_with(Default::default).layers.push(name.to_string()),
+            ["entry", name] => config.bar.get_or_insert_with(Default::default).entry = name.to_string(),
             ["use", _] => {}
             _ => return Err(format!("bad config line `{line}`")),
         }
@@ -129,7 +133,16 @@ pub unsafe extern "C" fn chroma_compile_free(result: *mut ChromaCompileResult) {
 /// Free with `chroma_string_free`.
 #[no_mangle]
 pub extern "C" fn chroma_frame_layout() -> *mut c_char {
-    let (members, size) = compile::frame_layout();
+    layout_text(compile::frame_layout())
+}
+
+/// The same for a tab bar shader's `frame`.
+#[no_mangle]
+pub extern "C" fn chroma_bar_frame_layout() -> *mut c_char {
+    layout_text(compile::bar_frame_layout())
+}
+
+fn layout_text((members, size): (Vec<(String, u32)>, u32)) -> *mut c_char {
     let mut s = format!("size {size}\n");
     for (n, o) in members {
         s.push_str(&format!("{n} {o}\n"));

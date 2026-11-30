@@ -10,18 +10,28 @@ struct SidebarView: View {
     var body: some View {
         List(selection: selection) {
             Section(tr("My Shaders", "Meine Shader")) {
-                if store.library.ownItems.isEmpty {
+                if own.isEmpty {
                     Text(tr("None yet. Create one with New Shader.", "Noch keine. Lege einen mit „Neuer Shader“ an."))
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                ForEach(store.library.ownItems) { row($0) }
+                ForEach(own) { row($0) }
             }
             // The examples that come with the app: always below everything you made yourself.
             Section(tr("Examples", "Beispiele")) {
-                ForEach(store.library.exampleItems) { row($0) }
+                ForEach(store.library.exampleItems.filter { $0.kind == store.sidebarKind }) { row($0) }
             }
         }
         .listStyle(.sidebar)
+        .id(store.sidebarKind)       // a list of its own per kind: swapping the rows of one table under its selection upsets it
+        .safeAreaInset(edge: .top, spacing: 0) {
+            Picker(tr("Shader type", "Shader-Art"), selection: Binding(get: { store.sidebarKind }, set: { store.showKind($0) })) {
+                ForEach(ShaderKind.allCases) { Text($0.name).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
         .onChange(of: store.renameRequest) { _, item in if let item { newName = item.name } }
         .alert(tr("Rename shader", "Shader umbenennen"), isPresented: Binding(get: { store.renameRequest != nil }, set: { if !$0 { store.renameRequest = nil } })) {
             TextField(tr("Name", "Name"), text: $newName)
@@ -62,6 +72,8 @@ struct SidebarView: View {
             .background(.bar)
         }
     }
+
+    private var own: [ShaderItem] { store.library.ownItems.filter { $0.kind == store.sidebarKind } }
 
     private func row(_ item: ShaderItem) -> some View {
         Label(item.name, systemImage: item.isExample ? "sparkles" : "wand.and.stars")

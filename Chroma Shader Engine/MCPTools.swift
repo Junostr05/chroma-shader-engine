@@ -6,14 +6,19 @@ enum MCPTools {
     typealias Outcome = (content: [[String: Any]], isError: Bool)
 
     static var instructions: String {
-        [intro, ChromaPreferences.section, "# Chroma shader documentation (complete)\n\n" + ChromaDocs.current]
+        [intro, ChromaPreferences.section, "# Chroma player shader documentation (complete)\n\n" + ChromaDocs.current(.player)]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
     /// What get_reference and the documentation resource return: the user's preferences, then the documentation.
-    static var reference: String {
-        [ChromaPreferences.section, ChromaDocs.current].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    static var reference: String { reference(.player) }
+
+    static func reference(_ kind: ShaderKind) -> String {
+        [ChromaPreferences.section, ChromaDocs.current(kind)].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
+
+    static let kindProperty: [String: Any] = ["type": "string", "enum": ["player", "bar"],
+                                              "description": "The kind of shader: player (default) or bar (the tab bar shader)."]
 
     private static let intro = """
     Chroma Shader Engine runs audio-reactive WGSL shaders (the Chroma shader contract) on a Mac. Each shader is a folder with \
@@ -22,6 +27,9 @@ enum MCPTools {
     Start with get_reference if you do not know the contract, read_shader to see a shader, then edit_shader (a precise \
     replacement) or write_shader (whole files). The reply to every change has a "Check:" line with compile errors \
     (file, line, column). capture_preview shows what the shader looks like; get_status and measure_cost_map show its cost.
+    There are two kinds of shader. A player shader (fn chroma) is documented below. A tab bar shader ("kind": "bar" in the \
+    manifest; behind, glass, front) draws in the app's tab bar: before you write or change one, call get_reference with kind "bar". \
+    create_shader takes kind. list_shaders says which kind each shader is.
     Note: the documentation below describes the whole Chroma contract. All uses work here. In this app the disc is a record drawn in code (discReal 0), the logo is the artist's name as white letters (logoReal 0), and photoReady stays 0 (no photo source; chromaPhoto is grey), so shaders must handle the not-real cases.
     """
 
@@ -41,7 +49,7 @@ enum MCPTools {
     private static let base: [[String: Any]] = [
         tool("get_reference", "Chroma shader contract reference",
              "The user's personal preferences (if any) and the complete Chroma shader documentation (the same text that came with the connection): function, frame inputs, helpers, manifest, libraries, params, rules.",
-             schema([:]), readOnly: true),
+             schema(["kind": kindProperty]), readOnly: true),
         tool("list_shaders", "List shaders",
              "Lists the shaders in the library with their number of saved versions and of changes made, and which one is open in the app.",
              schema([:]), readOnly: true),
@@ -66,7 +74,7 @@ enum MCPTools {
                     required: ["name", "file", "old_string", "new_string"])),
         tool("create_shader", "Create a shader",
              "Creates a new shader folder (source and manifest are optional: a small starting shader is used) and opens it in the app. Its first version is saved.",
-             schema(["name": string("The new shader's name."), "source": string("shader.wgsl"), "manifest": string("manifest.json"),
+             schema(["name": string("The new shader's name."), "kind": kindProperty, "source": string("shader.wgsl"), "manifest": string("manifest.json"),
                      "note": string("A short note.")], required: ["name"])),
         tool("validate_shader", "Check a shader without saving",
              "Checks a shader.wgsl and manifest.json the way the app runs them (manifest rules, what the source needs, WGSL to MSL translation) without saving anything. Give the files directly, or only a name to check the saved one.",
@@ -111,7 +119,7 @@ enum MCPTools {
     static func call(_ name: String, arguments a: [String: Any], actor: String, store: ShaderStore) async -> Outcome {
         do {
             switch name {
-            case "get_reference": return text(reference)
+            case "get_reference": return text(reference((a["kind"] as? String) == "bar" ? .bar : .player))
             case "list_shaders": return text(listShaders(store))
             case "read_shader": return text(try readShader(a, store))
             case "write_shader":
@@ -120,7 +128,11 @@ enum MCPTools {
                 return text(describe(change, name: try str(a, "name"), actor: actor), error: false)
             case "edit_shader": return text(try editShader(a, actor: actor, store))
             case "create_shader":
-                let (item, change) = try store.agentCreate(name: try str(a, "name"), source: a["source"] as? String, manifest: a["manifest"] as? String,
+                // Without files, the kind chooses the starting shader.
+                let kind: ShaderKind = (a["kind"] as? String) == "bar" || (a["manifest"] as? String).map { ShaderKind.of(manifestJSON: $0) } == .bar ? .bar : .player
+                let name = try str(a, "name")
+                let (item, change) = try store.agentCreate(name: name, source: (a["source"] as? String) ?? kind.template,
+                                                           manifest: (a["manifest"] as? String) ?? kind.defaultManifest(name: String(name.prefix(40))),
                                                            actor: actor, note: (a["note"] as? String) ?? "created")
                 return text("Created “\(item.name)”.\n" + describe(change, name: item.name, actor: actor))
             case "validate_shader": return text(try validate(a, store))
@@ -165,7 +177,7 @@ enum MCPTools {
         for item in store.library.items {
             let index = ShaderHistory(folder: item.url).load()
             let open = (item == store.selected ? "  [open in the app]" : "") + (item.isExample ? "  [built-in example]" : "")
-            lines.append("- \(item.name) · \(index.versions.count) version(s), \(index.totalChanges) change(s)\(open)")
+            lines.append("- \(item.name) · \(item.kind == .bar ? "tab bar" : "player") shader · \(index.versions.count) version(s), \(index.totalChanges) change(s)\(open)")
         }
         return lines.joined(separator: "\n")
     }
@@ -187,6 +199,7 @@ enum MCPTools {
         let check = ShaderValidation.check(source: files.source, manifestJSON: files.manifest)
         return """
         shader: \(item.name)\(item == store.selected ? "  (open in the app)" : "")
+        kind: \(ShaderKind.of(manifestJSON: files.manifest) == .bar ? "tab bar (get_reference with kind bar)" : "player")
         newest version: \(index.latest == 0 ? "none saved yet" : "v\(index.latest)") · changes made: \(index.totalChanges)
         check: \(check.summary)
         \(item == store.selected && store.dirty ? "note: the editor holds unsaved edits; this is their text.\n" : "")
@@ -304,8 +317,11 @@ enum MCPTools {
         case .stopped(let t, let d): lines.append("Health: STOPPED (\(t)) — \(d)")
         }
         let p = store.perf
-        lines.append(String(format: "GPU: live %.2f ms, full clock %@, slowest recent frame %.2f ms, %.0f fps (target %d). Budget %.1f ms (40%% of a frame); past 40 ms the app draws it smaller.",
-                            p.liveMs, p.fullClockMs.map { String(format: "%.2f ms", $0) } ?? "not measured yet", p.slowestMs, p.fps, p.targetFPS, p.budgetMs))
+        let limits = store.kind == .bar ? Governor.Limits.bar : Governor.Limits()
+        lines.append(String(format: "GPU: live %.2f ms, full clock %@, slowest recent frame %.2f ms, %.0f fps (target %d). Budget %.1f ms (%.0f%% of a frame); past %.0f ms the app draws it smaller%@.",
+                            p.liveMs, p.fullClockMs.map { String(format: "%.2f ms", $0) } ?? "not measured yet", p.slowestMs, p.fps, p.targetFPS,
+                            limits.share * 1000 / Double(max(p.targetFPS, 1)), limits.share * 100, limits.drawSmaller * 1000,
+                            store.kind == .bar ? ", past 8 ms sets it aside (all layers together)" : ""))
         lines.append("Drawn: \(store.renderInfo)")
         return lines.joined(separator: "\n")
     }
@@ -331,6 +347,9 @@ enum MCPTools {
     private static func costMap(_ store: ShaderStore) async -> Outcome {
         guard let renderer = store.renderer, !store.health.isStopped else {
             return text("The shader is not running, so it cannot be timed.", error: true)
+        }
+        guard store.kind == .player else {
+            return text("The cost map is only for player shaders so far. get_status and benchmark time a tab bar shader's layers together.", error: true)
         }
         guard let map = await renderer.measureCostMap(progress: { _ in }) else { return text("The measurement failed.", error: true) }
         store.costMap = map

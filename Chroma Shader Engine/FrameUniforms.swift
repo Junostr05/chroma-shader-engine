@@ -7,8 +7,9 @@ final class FrameUniforms {
     private let offsets: [String: Int]
     let storage: UnsafeMutableRawPointer
 
-    init() {
-        let raw = chroma_frame_layout()!
+    /// `bar`: a tab bar shader's frame, which has the bar block where the player's has the lyrics.
+    init(bar: Bool = false) {
+        let raw = (bar ? chroma_bar_frame_layout() : chroma_frame_layout())!
         let text = String(cString: raw)
         chroma_string_free(raw)
         var size = 0

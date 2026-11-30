@@ -10,14 +10,15 @@ struct ContentView: View {
     @State private var showSetup: Bool
     @State private var showSettings = false
     @State private var settingsTab = 0
-    @State private var mcp = MCPService()
+    let mcp: MCPService
     @AppStorage("showEditor") private var showEditor = true
     @AppStorage("showInspector") private var showInspector = true
 
     static let setupDoneKey = "setupDone"
 
-    init(store: ShaderStore) {
+    init(store: ShaderStore, mcp: MCPService) {
         self.store = store
+        self.mcp = mcp
         let p = AudioPermission()
         _permission = State(initialValue: p)
         _showSetup = State(initialValue: !UserDefaults.standard.bool(forKey: Self.setupDoneKey) || p.state != .granted
@@ -171,10 +172,12 @@ struct PreviewPane: View {
                 .buttonBorderShape(.circle)
                 .help(store.isRecording ? tr("Stop recording", "Aufnahme beenden") : tr("Record the preview with its sound (right-click for resolution and format)", "Die Vorschau mit Ton aufnehmen (Rechtsklick für Auflösung und Format)"))
                 .contextMenu { RecordSettingsPickers().disabled(store.isRecording) }
-                Button { store.toggleVisualizer() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                    .glassButtonStyle()
-                    .buttonBorderShape(.circle)
-                    .help(tr("Full screen visualizer (⇧⌘F, Escape to leave)", "Vollbild-Visualizer (⇧⌘F, Escape zum Verlassen)"))
+                if store.kind == .player {
+                    Button { store.toggleVisualizer() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                        .glassButtonStyle()
+                        .buttonBorderShape(.circle)
+                        .help(tr("Full screen visualizer (⇧⌘F, Escape to leave)", "Vollbild-Visualizer (⇧⌘F, Escape zum Verlassen)"))
+                }
                 if let onDetach {
                     Button(action: onDetach) { Image(systemName: "arrow.up.forward.app") }
                         .glassButtonStyle()
@@ -189,17 +192,27 @@ struct PreviewPane: View {
         }
     }
 
+    /// A tab bar is a phone's: with an iPad chosen the first iPhone stands in.
+    private var barScreen: CGSize {
+        let profile = store.player.profile.isTablet ? DeviceProfile.all[0] : store.player.profile
+        return profile.size(landscape: store.player.landscape)
+    }
+
     private var device: some View {
         let shape = RoundedRectangle(cornerRadius: 36, style: .continuous)
         return ZStack {
             ShaderView(store: store)
-            PlayerOverlay(model: store.player)
-            TouchCatcher(model: store.player)
+            if store.kind == .bar {
+                BarCatcher(scene: store.barScene, screen: barScreen)
+            } else {
+                PlayerOverlay(model: store.player)
+                TouchCatcher(model: store.player)
+            }
         }
         .overlay {
             if store.showCostMap, let map = store.costMap { CostMapOverlay(map: map) }
         }
-        .aspectRatio(store.player.aspect, contentMode: .fit)
+        .aspectRatio(store.kind == .bar ? barScreen.width / barScreen.height : store.player.aspect, contentMode: .fit)
         .clipShape(shape)
         .overlay(shape.strokeBorder(.white.opacity(0.14), lineWidth: 1))
         .shadow(color: .black.opacity(0.35), radius: 20, y: 10)

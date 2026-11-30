@@ -65,7 +65,7 @@ struct InspectorView: View {
         return Form {
             Section(tr("Device", "Gerät")) {
                 Picker(tr("Device", "Gerät"), selection: $player.profile) {
-                    ForEach(DeviceProfile.all) { Text($0.name).tag($0) }
+                    ForEach(DeviceProfile.all.filter { store.kind == .player || !$0.isTablet }) { Text($0.name).tag($0) }
                 }
                 Toggle(tr("Landscape", "Querformat"), isOn: $player.landscape)
                 VStack(alignment: .leading, spacing: 6) {
@@ -82,6 +82,7 @@ struct InspectorView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if store.kind == .bar { BarSection(store: store) }
             SoundSection(store: store, permission: permission, onAudioSetup: onAudioSetup)
         }
         .formStyle(.grouped)

@@ -17,6 +17,9 @@ pub const LYRICS_PRELUDE: &str = include_str!("prelude_lyrics.wgsl");
 pub const MAX_USER_BYTES: usize = 128 * 1024;
 pub const VS_NAME: &str = "chroma_vs";
 pub const FS_NAME: &str = "chroma_fs";
+pub const BAR_FIELDS: &str = include_str!("prelude_bar_fields.wgsl");
+pub const BAR_PRELUDE: &str = include_str!("prelude_bar.wgsl");
+const BAR_REFUSAL: &str = "a tab bar shader writes behind, glass or front";
 const STUB: &str = "fn chroma(uv: vec2f) -> vec4f { return vec4f(0.0); }";
 const STATE_STUB: &str = "fn chromaUpdate(slot: u32, old: vec4f) -> vec4f { return old; }";
 pub const STATE_NAME: &str = "chroma_state_fs";
@@ -36,6 +39,38 @@ pub struct Config {
     pub labels: Vec<String>,
     /// Which converter writes the MSL.
     pub converter: Converter,
+    /// Some for a tab bar shader.
+    pub bar: Option<Bar>,
+}
+
+/// A tab bar shader: the layers its manifest lists, and the one this compile draws.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Bar {
+    pub layers: Vec<String>,
+    pub entry: String,
+}
+
+pub const BAR_LAYERS: [&str; 3] = ["behind", "glass", "front"];
+
+/// The contract's WGSL for the kind: a bar module has the bar block where a player's has the lyrics, the bar's
+/// helpers, and none of the player's element ids.
+fn base_prelude(bar: bool) -> &'static str {
+    if !bar {
+        return PRELUDE;
+    }
+    static CELL: OnceLock<String> = OnceLock::new();
+    CELL.get_or_init(|| {
+        let swap = |src: &str, name: &str, with: &str| -> String {
+            let open = format!("//<{name}>");
+            let close = format!("//</{name}>");
+            let a = src.find(&open).expect("prelude marker");
+            let b = src.find(&close).expect("prelude marker") + close.len();
+            format!("{}{}{}", &src[..a], with, &src[b..])
+        };
+        let s = swap(PRELUDE, "lyrics-fields", BAR_FIELDS);
+        let s = swap(&s, "player-ids", "");
+        format!("{s}{BAR_PRELUDE}")
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -187,13 +222,32 @@ pub fn labels_block(ids: &[String]) -> Result<String, CompileError> {
 }
 
 /// Everything in front of the user's code: the prelude, the generated `params`, the requested libraries.
-fn prefix_of(params: &str, libs: &str) -> String {
-    format!("{PRELUDE}{params}{libs}")
+fn prefix_of(params: &str, libs: &str, bar: bool) -> String {
+    format!("{}{params}{libs}", base_prelude(bar))
 }
 
-fn assemble(user: &str, prefix: &str, state: bool) -> String {
+fn assemble(user: &str, prefix: &str, state: bool, bar: Option<&Bar>) -> String {
     let tail = if state { STATE_EPILOGUE } else { "" };
-    format!("{prefix}\n{user}\n{EPILOGUE}{tail}")
+    match bar {
+        None => format!("{prefix}\n{user}\n{EPILOGUE}{tail}"),
+        Some(b) => {
+            let epilogue = include_str!("epilogue_bar.wgsl").replace("CHROMA_ENTRY", &b.entry);
+            format!("{prefix}\n{user}\n{epilogue}{tail}")
+        }
+    }
+}
+
+/// What a shader must define, standing in for the user's code.
+fn stub(state: bool, bar: Option<&Bar>) -> String {
+    let mut s = match bar {
+        None => STUB.to_string(),
+        Some(b) => b.layers.iter().map(|l| format!("fn {l}(uv: vec2f) -> vec4f {{ return vec4f(0.0); }}\n")).collect(),
+    };
+    if state {
+        s.push('\n');
+        s.push_str(STATE_STUB);
+    }
+    s
 }
 
 fn map_location(abs_line: u32, abs_col: u32, user: &str, prefix: &str) -> (u32, u32) {
@@ -401,16 +455,26 @@ fn module_names(m: &Module) -> HashSet<String> {
 fn prelude_module() -> &'static (Module, HashSet<String>) {
     static CELL: OnceLock<(Module, HashSet<String>)> = OnceLock::new();
     CELL.get_or_init(|| {
-        let src = assemble(STUB, &prefix_of(&params_block(&[], false).unwrap(), ""), false);
+        let src = assemble(STUB, &prefix_of(&params_block(&[], false).unwrap(), "", false), false, None);
         let module = naga::front::wgsl::parse_str(&src).expect("the prelude must parse");
         let names = module_names(&module);
         (module, names)
     })
 }
 
+/// The same for a tab bar module, whose bar block takes the lyrics' bytes.
+pub fn bar_frame_layout() -> (Vec<(String, u32)>, u32) {
+    let b = Bar { layers: vec!["behind".into()], entry: "behind".into() };
+    let src = assemble(&stub(false, Some(&b)), &prefix_of(&params_block(&[], false).unwrap(), "", true), false, Some(&b));
+    layout_of(&naga::front::wgsl::parse_str(&src).expect("the bar prelude must parse"))
+}
+
 /// Byte offset of every member of `ChromaFrame`, and its total size.
 pub fn frame_layout() -> (Vec<(String, u32)>, u32) {
-    let (module, _) = prelude_module();
+    layout_of(&prelude_module().0)
+}
+
+fn layout_of(module: &Module) -> (Vec<(String, u32)>, u32) {
     for (_, t) in module.types.iter() {
         if t.name.as_deref() == Some("ChromaFrame") {
             if let TypeInner::Struct { members, span } = &t.inner {
@@ -476,7 +540,7 @@ const LIB_NAMES: &[(&str, &[&str], &[&str])] = &[
 
 pub fn infer(user: &str) -> Inferred {
     let mut out = Inferred::default();
-    let mut add = |list: &mut Vec<String>, name: &str| {
+    let add = |list: &mut Vec<String>, name: &str| {
         if !list.iter().any(|x| x == name) {
             list.push(name.to_string());
         }
@@ -531,21 +595,50 @@ fn resource_map() -> msl::BindingMap {
 }
 
 pub fn compile(user: &str, config: &Config) -> Result<Compiled, CompileError> {
+    let bar = config.bar.as_ref();
+    if let Some(b) = bar {
+        let known = |l: &String| BAR_LAYERS.contains(&l.as_str());
+        if b.layers.is_empty() || !b.layers.iter().all(known) || !b.layers.contains(&b.entry) {
+            return Err(CompileError::new("`layers` lists 1 to 3 of behind, glass, front", 0, 0));
+        }
+        if config.lyrics {
+            return Err(CompileError::new("a tab bar shader can't use lyrics", 0, 0));
+        }
+    }
     check_source(user, config.lyrics)?;
     let params = params_block(&config.params, config.params32)?;
     let libs = libs::assemble(&config.libs).map_err(|m| CompileError::new(m, 0, 0))?;
     let labels = labels_block(&config.labels)?;
     let lyrics = if config.lyrics { LYRICS_PRELUDE } else { "" };
-    let prefix = prefix_of(&params, &format!("{lyrics}{labels}{libs}"));
+    let prefix = prefix_of(&params, &format!("{lyrics}{labels}{libs}"), bar.is_some());
     let state = config.state;
-    let src = assemble(user, &prefix, state);
+    let src = assemble(user, &prefix, state, bar);
     // The names the engine itself declares (prelude, params, libraries): not the shader's, so not checked.
     let engine_names = {
-        let stub = if state { format!("{STUB}\n{STATE_STUB}") } else { STUB.to_string() };
-        let m = naga::front::wgsl::parse_str(&assemble(&stub, &prefix, state))
+        let m = naga::front::wgsl::parse_str(&assemble(&stub(state, bar), &prefix, state, bar))
             .map_err(|e| CompileError::new(format!("a library does not parse: {}", e.message()), 0, 0))?;
         module_names(&m)
     };
+
+    if let Some(b) = bar {
+        let defined: Vec<Token> = tokens(user).into_iter().filter(|t| t.depth == 0 && t.prev_word == "fn").collect();
+        if let Some(t) = defined.iter().find(|t| t.text == "chroma") {
+            return Err(CompileError::new(BAR_REFUSAL, t.line, t.column));
+        }
+        for layer in BAR_LAYERS {
+            let found = defined.iter().find(|t| t.text == layer);
+            let listed = b.layers.iter().any(|l| l == layer);
+            match (found, listed) {
+                (Some(t), false) => {
+                    return Err(CompileError::new(format!("`{layer}` is defined but the manifest's `layers` doesn't list it"), t.line, t.column));
+                }
+                (None, true) => {
+                    return Err(CompileError::new(format!("`layers` lists `{layer}`: define `fn {layer}(uv: vec2f) -> vec4f`"), 0, 0));
+                }
+                _ => {}
+            }
+        }
+    }
 
     let module = naga::front::wgsl::parse_str(&src).map_err(|e| {
         let (l, c) = e
@@ -604,18 +697,20 @@ pub fn compile(user: &str, config: &Config) -> Result<Compiled, CompileError> {
         }
     }
 
-    let signature_ok = module.functions.iter().any(|(_, f)| {
-        f.name.as_deref() == Some("chroma")
-            && f.arguments.len() == 1
-            && is_vec(&module.types[f.arguments[0].ty].inner, VectorSize::Bi)
-            && f.result.as_ref().is_some_and(|r| is_vec(&module.types[r.ty].inner, VectorSize::Quad))
-    });
-    if !signature_ok {
-        return Err(CompileError::new(
-            "the shader must define exactly `fn chroma(uv: vec2f) -> vec4f`",
-            0,
-            0,
-        ));
+    let required: Vec<&str> = match bar {
+        None => vec!["chroma"],
+        Some(b) => b.layers.iter().map(String::as_str).collect(),
+    };
+    for name in required {
+        let signature_ok = module.functions.iter().any(|(_, f)| {
+            f.name.as_deref() == Some(name)
+                && f.arguments.len() == 1
+                && is_vec(&module.types[f.arguments[0].ty].inner, VectorSize::Bi)
+                && f.result.as_ref().is_some_and(|r| is_vec(&module.types[r.ty].inner, VectorSize::Quad))
+        });
+        if !signature_ok {
+            return Err(CompileError::new(format!("the shader must define exactly `fn {name}(uv: vec2f) -> vec4f`"), 0, 0));
+        }
     }
 
     if state {
@@ -798,7 +893,7 @@ mod tests {
     }
 
     fn with(libs: &[&str], state: bool) -> Config {
-        Config { params: vec![], libs: libs.iter().map(|s| s.to_string()).collect(), state, params32: false, lyrics: false, labels: vec![], converter: Converter::Naga }
+        Config { bar: None, params: vec![], libs: libs.iter().map(|s| s.to_string()).collect(), state, params32: false, lyrics: false, labels: vec![], converter: Converter::Naga }
     }
 
     #[test]
@@ -982,5 +1077,76 @@ mod spirv_cross_tests {
             std::fs::write(format!("{dir}/fs.metal"), &c.msl).unwrap();
             std::fs::write(format!("{dir}/vs.metal"), &vs).unwrap();
         }
+    }
+
+    fn bar_config(layers: &[&str], entry: &str) -> Config {
+        Config { bar: Some(Bar { layers: layers.iter().map(|s| s.to_string()).collect(), entry: entry.into() }), ..Default::default() }
+    }
+
+    const THREE: &str = "fn behind(uv: vec2f) -> vec4f { return vec4f(chromaBarSdf(uv, CHROMA_BAR_CAPSULE)); }
+        fn glass(uv: vec2f) -> vec4f { return vec4f(chromaBarCoverage(uv, chromaBarTab(0)), chromaBarPixel(), f32(chromaBarIsland(1)), frame.barContracted); }
+        fn front(uv: vec2f) -> vec4f { let r = chromaBarRect(CHROMA_BAR_LIT); return vec4f(chromaBarUv(r.xy), f32(frame.barLayer), chromaBarRadius(CHROMA_BAR_LENS) + chromaElementState(CHROMA_BAR_PLAY).y); }";
+
+    #[test]
+    fn bar_layers_compile() {
+        for converter in [Converter::Naga, Converter::SpirvCross] {
+            for entry in BAR_LAYERS {
+                let mut cfg = bar_config(&BAR_LAYERS, entry);
+                cfg.converter = converter;
+                assert!(compile(THREE, &cfg).is_ok(), "{entry}: {:?}", compile(THREE, &cfg).err());
+            }
+        }
+    }
+
+    #[test]
+    fn bar_frame_offsets() {
+        let (player, size) = frame_layout();
+        let (bar, bar_size) = bar_frame_layout();
+        assert_eq!(size, bar_size);
+        let at = |list: &Vec<(String, u32)>, n: &str| list.iter().find(|m| m.0 == n).unwrap().1;
+        let base = at(&player, "lyricsReady");
+        for (name, add) in [("barLayer", 0), ("barContracted", 4), ("barHandOff", 8), ("barShown", 12), ("barCanvas", 16), ("barRect", 32),
+                            ("barTab", 48), ("barPress", 64), ("barMorph", 80), ("barInfo", 96), ("barTrack", 112), ("barRadii", 128), ("barReserved", 256)] {
+            assert_eq!(at(&bar, name), base + add, "{name}");
+        }
+        assert_eq!(at(&bar, "safeArea"), at(&player, "safeArea"));
+        assert_eq!(base, 304 + (base - 304));
+    }
+
+    #[test]
+    fn bar_refuses_chroma() {
+        let e = compile("fn chroma(uv: vec2f) -> vec4f { return vec4f(0.0); }", &bar_config(&["behind"], "behind")).unwrap_err();
+        assert_eq!(e.message, "a tab bar shader writes behind, glass or front");
+        assert_eq!(e.line, 1);
+    }
+
+    #[test]
+    fn bar_layer_mismatch() {
+        let one = "fn behind(uv: vec2f) -> vec4f { return vec4f(0.0); }";
+        let e = compile(one, &bar_config(&["behind", "front"], "behind")).unwrap_err();
+        assert!(e.message.contains("`front`"), "{}", e.message);
+        let two = "fn behind(uv: vec2f) -> vec4f { return vec4f(0.0); }\nfn glass(uv: vec2f) -> vec4f { return vec4f(0.0); }";
+        let e = compile(two, &bar_config(&["behind"], "behind")).unwrap_err();
+        assert!(e.message.contains("`glass`"), "{}", e.message);
+        assert_eq!(e.line, 2);
+    }
+
+    #[test]
+    fn bar_has_no_player_names() {
+        let cfg = bar_config(&["behind"], "behind");
+        assert!(compile("fn behind(uv: vec2f) -> vec4f { return chromaElement(CHROMA_ELEMENT_PLAY); }", &cfg).is_err());
+        assert!(compile("fn behind(uv: vec2f) -> vec4f { return vec4f(frame.lyricIndex); }", &cfg).is_err());
+        let e = compile("\nfn behind(uv: vec2f) -> vec4f { return vec4f(nope); }", &cfg).unwrap_err();
+        assert_eq!(e.line, 2);
+    }
+
+    #[test]
+    fn bar_doc_example_compiles() {
+        let doc = include_str!("../../docs/contract/tab-bar-shaders.md");
+        let start = doc.find("// The pieces of glass as one shape").expect("the C4 example");
+        let end = start + doc[start..].find("```").unwrap();
+        let mut cfg = bar_config(&["behind"], "behind");
+        cfg.state = false;
+        compile(&doc[start..end], &cfg).unwrap();
     }
 }

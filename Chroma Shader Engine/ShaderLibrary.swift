@@ -7,6 +7,8 @@ struct ShaderItem: Identifiable, Hashable {
     /// For an example that comes with the app: where its two files are (inside the app, read-only).
     var fixedSource: URL?
     var fixedManifest: URL?
+    /// What its manifest says it is.
+    var kind = ShaderKind.player
     var id: String { isExample ? "example:" + name : name }
     var sourceURL: URL { fixedSource ?? url.appendingPathComponent("shader.wgsl") }
     var manifestURL: URL { fixedManifest ?? url.appendingPathComponent("manifest.json") }
@@ -60,17 +62,21 @@ final class ShaderLibrary {
             (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
                 && FileManager.default.fileExists(atPath: $0.appendingPathComponent("shader.wgsl").path)
         }
-        .map { ShaderItem(name: $0.lastPathComponent, url: $0) }
+        .map { ShaderItem(name: $0.lastPathComponent, url: $0, kind: Self.kind(at: $0.appendingPathComponent("manifest.json"))) }
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         // Your own shaders first, then the examples that come with the app.
         let examples = Examples.all.map {
             ShaderItem(name: Self.folderName(for: $0), url: $0.sourceURL.deletingLastPathComponent(),
-                       fixedSource: $0.sourceURL, fixedManifest: $0.manifestURL)
+                       fixedSource: $0.sourceURL, fixedManifest: $0.manifestURL, kind: ShaderKind.of(manifestJSON: $0.manifest))
         }
         let found = own + examples
         let changed = found != items
         if changed { items = found }
         return changed
+    }
+
+    private static func kind(at manifest: URL) -> ShaderKind {
+        (try? String(contentsOf: manifest, encoding: .utf8)).map { ShaderKind.of(manifestJSON: $0) } ?? .player
     }
 
     /// Your own shaders, and the examples that come with the app.

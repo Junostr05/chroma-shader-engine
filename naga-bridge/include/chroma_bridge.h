@@ -31,6 +31,7 @@ char *chroma_infer(const char *source);
 // Layout of the `frame` uniform: "size N\n" then "name offset\n" per member.
 // Free with chroma_string_free.
 char *chroma_frame_layout(void);
+char *chroma_bar_frame_layout(void);
 void chroma_string_free(char *s);
 
 #ifdef __cplusplus

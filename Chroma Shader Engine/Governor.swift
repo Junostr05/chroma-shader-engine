@@ -26,6 +26,16 @@ final class Governor {
     /// when it has little to do, so the live times of a cheap shader look several times too high; deciding by those
     /// would cut the frame rate of a shader that has plenty of room, which slows the GPU further. nil until measured.
     private(set) var baseCost: Double?
+    /// What a shader may cost. The player's: 40 % of a frame, then drawn smaller and set aside past 40 ms. A tab bar's:
+    /// 15 %, smaller past 6 ms, set aside past 8 ms (C9 of the contract).
+    struct Limits {
+        var share = 0.4
+        var drawSmaller = 0.040
+        var setAside = 0.040
+        static let bar = Limits(share: 0.15, drawSmaller: 0.006, setAside: 0.008)
+    }
+    var limits = Limits()
+
     /// While true (recording) the frame rate and size are left as they are.
     var frozen = false
 
@@ -74,7 +84,7 @@ final class Governor {
         guard !frozen, frames > 30 else { return false }          // the first frames compile and warm up
 
         let cost = baseCost ?? gpuAverage
-        let budget = 0.4 / Double(fps)
+        let budget = limits.share / Double(fps)
         if cost > budget {
             overBudget += dt
         } else {
@@ -90,7 +100,7 @@ final class Governor {
             return true
         }
         // At 30 frames a second already: only a really slow shader is drawn smaller, then set aside.
-        if cost > 0.040 {
+        if cost > (scaleLowered ? limits.setAside : limits.drawSmaller) {
             if !scaleLowered {
                 scaleLowered = true
                 scaleFactor = 0.7

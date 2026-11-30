@@ -77,6 +77,14 @@ private struct CostMapControls: View {
     let store: ShaderStore
 
     var body: some View {
+        if store.kind == .bar {
+            Text(tr("The cost map is only for player shaders so far. The GPU times above are a tab bar shader's layers together.",
+                    "Die Kostenkarte gibt es bisher nur für Player-Shader. Die GPU-Zeiten oben sind die der Ebenen eines Tab-Leisten-Shaders zusammen."))
+                .font(.caption).foregroundStyle(.secondary)
+        } else { map }
+    }
+
+    private var map: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 if let progress = store.costMapProgress {

@@ -115,7 +115,7 @@ private struct InfoPane: View {
             Section(tr("Agents", "Agenten")) {
                 LabeledContent(tr("Access", "Zugang"), value: mcp.isRunning ? tr("on, 127.0.0.1:\(String(mcp.port))", "an, 127.0.0.1:\(String(mcp.port))") : tr("off", "aus"))
                 LabeledContent(tr("Requests", "Anfragen"), value: "\(mcp.requestCount)")
-                LabeledContent(tr("Documentation", "Dokumentation"), value: ChromaDocs.isCustom ? tr("custom version", "eigene Fassung") : tr("built in", "eingebaut"))
+                LabeledContent(tr("Documentation", "Dokumentation"), value: ShaderKind.allCases.contains { ChromaDocs.isCustom($0) } ? tr("custom version", "eigene Fassung") : tr("built in", "eingebaut"))
             }
         }
         .formStyle(.grouped)
@@ -124,14 +124,22 @@ private struct InfoPane: View {
 
 /// The text agents receive as the Chroma documentation: replaceable by pasting a newer one.
 private struct DocsPane: View {
-    @State private var text = ChromaDocs.current
-    @State private var saved = ChromaDocs.current
+    @State private var kind = ShaderKind.player
+    @State private var text = ChromaDocs.current(.player)
+    @State private var saved = ChromaDocs.current(.player)
     @State private var info = ""
 
     private var dirty: Bool { text != saved }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            Picker(tr("Shader type", "Shader-Art"), selection: $kind) {
+                ForEach(ShaderKind.allCases) { Text($0.name).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(dirty)                       // save or reset first, so nothing typed is lost
+            .onChange(of: kind) { _, new in text = ChromaDocs.current(new); saved = text; info = "" }
             Text(tr("Every Claude or Codex session gets this text when it connects. When the documentation on the Chroma website changes, just paste the new version here.", "Diesen Text bekommt jede Claude- oder Codex-Sitzung beim Verbinden. Ändert sich die Dokumentation auf der Chroma-Seite, einfach die neue Fassung hier einfügen."))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             TextEditor(text: $text)
@@ -144,15 +152,15 @@ private struct DocsPane: View {
                     if let s = NSPasteboard.general.string(forType: .string), !s.isEmpty { text = s }
                 }
                 Button(tr("Reset to Built-in", "Auf Standard zurück")) {
-                    ChromaDocs.resetToBuiltIn()
-                    text = ChromaDocs.current; saved = text; info = tr("Built-in version restored.", "Eingebaute Fassung wiederhergestellt.")
+                    ChromaDocs.resetToBuiltIn(kind)
+                    text = ChromaDocs.current(kind); saved = text; info = tr("Built-in version restored.", "Eingebaute Fassung wiederhergestellt.")
                 }
-                .disabled(!ChromaDocs.isCustom && !dirty)
+                .disabled(!ChromaDocs.isCustom(kind) && !dirty)
                 Spacer()
                 Text(info.isEmpty ? status : info).font(.caption).foregroundStyle(.secondary)
                 Button(tr("Save", "Sichern")) {
-                    ChromaDocs.save(text)
-                    text = ChromaDocs.current; saved = text
+                    ChromaDocs.save(text, kind)
+                    text = ChromaDocs.current(kind); saved = text
                     info = tr("Saved. New sessions get this version; open ones can call get_reference.", "Gesichert. Neue Sitzungen bekommen diese Fassung; offene können get_reference aufrufen.")
                 }
                 .keyboardShortcut("s", modifiers: .command)
@@ -165,8 +173,8 @@ private struct DocsPane: View {
 
     private var status: String {
         let kb = Double(text.utf8.count) / 1024
-        let when = ChromaDocs.updatedAt.map { tr(" · changed ", " · geändert ") + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
-        return String(format: "%@ · %.1f KB", ChromaDocs.isCustom ? tr("custom version", "eigene Fassung") : tr("built in", "eingebaut"), kb) + when + (dirty ? tr(" · unsaved", " · ungesichert") : "")
+        let when = ChromaDocs.updatedAt(kind).map { tr(" · changed ", " · geändert ") + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
+        return String(format: "%@ · %.1f KB", ChromaDocs.isCustom(kind) ? tr("custom version", "eigene Fassung") : tr("built in", "eingebaut"), kb) + when + (dirty ? tr(" · unsaved", " · ungesichert") : "")
     }
 }
 

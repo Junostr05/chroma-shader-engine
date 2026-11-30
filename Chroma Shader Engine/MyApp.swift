@@ -3,12 +3,15 @@ import AppKit
 
 @main struct MyApp: App {
     @State private var store = ShaderStore()
+    /// One agent server for the whole app. A server per window left the old one listening whenever the window was closed
+    /// and opened again, each on the next port, with mcp.json naming the newest.
+    @State private var mcp = MCPService()
 
     init() { DetachedLaunch.begin() }
 
     var body: some Scene {
         WindowGroup {
-            ContentView(store: store)
+            ContentView(store: store, mcp: mcp)
         }
         .defaultSize(width: 1280, height: 820)
         .commands { AppCommands(store: store) }

@@ -19,6 +19,12 @@ struct ShaderManifest {
     ]
 
     var contract = 1
+    var kind = ShaderKind.player
+    /// A tab bar shader's functions, as listed; how far above the bar's top it draws (points); frames a second while
+    /// nothing plays.
+    var layers: [BarLayer] = []
+    var overflow = 24
+    var idle = 0
     var name: String
     var description: String?
     var fps = 60
@@ -61,14 +67,25 @@ struct ShaderManifest {
 
     var usesParams32: Bool { uses.contains("params32") }
 
+    /// What a tab bar manifest can't list: the bar has no room for them.
+    static let refusedInBar = ["clip", "text", "texts", "lyrics", "disc", "logo", "photo"]
+
     /// The bridge's description of the manifest: one line per param, lib and use that changes the module.
-    var bridgeConfig: String {
+    var bridgeConfig: String { bridgeConfig(entry: nil) }
+
+    /// For a tab bar shader, `entry` is the layer this compile draws (the first listed one without it).
+    func bridgeConfig(entry: BarLayer?) -> String {
         var lines = params.map { "param|\($0.id)|\($0.type.rawValue)" }
         lines += libs.map { "lib|\($0)" }
         if uses.contains("state") { lines.append("use|state") }
         if usesParams32 { lines.append("use|params32") }
         if uses.contains("lyrics") { lines.append("use|lyrics") }
         lines += texts.map { "label|\($0.id)" }
+        if kind == .bar {
+            lines.append("kind|bar")
+            lines += layers.map { "layer|\($0.rawValue)" }
+            if let e = entry ?? layers.first { lines.append("entry|\(e.rawValue)") }
+        }
         if ShaderConverter.current == .spirvCross { lines.append("converter|spirvcross") }
         return lines.joined(separator: "\n")
     }
@@ -82,7 +99,7 @@ struct ShaderManifest {
         for line in String(cString: raw).split(separator: "\n") {
             let p = line.split(separator: "|").map(String.init)
             guard p.count == 2 else { continue }
-            if p[0] == "use", !uses.contains(p[1]) {
+            if p[0] == "use", !uses.contains(p[1]), kind != .bar || !Self.refusedInBar.contains(p[1]) {
                 uses.append(p[1]); added.append(p[1])
             } else if p[0] == "lib", !libs.contains(where: { $0.hasPrefix(p[1] + "@") }) {
                 libs.append("\(p[1])@1"); added.append(p[1])
@@ -126,13 +143,18 @@ struct ShaderManifest {
         let size = jsonbText(object).utf8.count
         guard size <= maxBytes else { throw ManifestError("the manifest is \(size) bytes as stored; the limit is \(maxBytes)") }
         guard let top = object as? [String: Any] else { throw ManifestError("the manifest must be a JSON object") }
-        try checkKeys(top, allowed: ["contract", "name", "description", "fps", "scale", "uses", "needsLyrics", "libs", "texts", "params"], in: "the manifest")
+        try checkKeys(top, allowed: ["contract", "name", "description", "fps", "scale", "uses", "needsLyrics", "libs", "texts", "params", "kind", "layers", "overflow", "idle"], in: "the manifest")
 
         guard let contract = int(top["contract"]), contract == 1 else { throw ManifestError("contract must be 1") }
         let name = try string(top, "name", in: "the manifest", length: 1...40)
         var m = ShaderManifest(name: name)
         m.contract = contract
         if top["description"] != nil { m.description = try string(top, "description", in: "the manifest", length: 0...200) }
+        if let v = top["kind"] {
+            guard (v as? String) == "bar" else { throw ManifestError("kind must be \"bar\" (or left out for a player shader)") }
+            m.kind = .bar
+            m.scale = 0.5
+        }
         if let v = top["fps"] {
             guard let f = int(v), [30, 60, 120].contains(f) else { throw ManifestError("fps must be 30, 60 or 120") }
             m.fps = f
@@ -192,7 +214,38 @@ struct ShaderManifest {
             }
             if m.params.contains(where: { $0.type == .choice }) && !m.uses.contains("choice") { m.uses.append("choice") }
         }
+        try checkKind(&m, top)
         return m
+    }
+
+    /// The rules that differ between the kinds (C8 of the contract).
+    private static func checkKind(_ m: inout ShaderManifest, _ top: [String: Any]) throws {
+        guard m.kind == .bar else {
+            for key in ["layers", "overflow", "idle"] where top[key] != nil {
+                throw ManifestError("\(key) is only for a tab bar shader (\"kind\": \"bar\")")
+            }
+            return
+        }
+        if let refused = refusedInBar.first(where: { m.uses.contains($0) }) {
+            throw ManifestError("a tab bar shader can't use \"\(refused)\": the bar has no room for it")
+        }
+        if top["texts"] != nil { throw ManifestError("a tab bar shader can't have texts: the bar has no room for them") }
+        if top["needsLyrics"] != nil { throw ManifestError("a tab bar shader can't set needsLyrics: it has no lyrics") }
+        if m.fps == 120 { throw ManifestError("a tab bar shader's fps is 30 or 60") }
+        guard let list = top["layers"] as? [String], (1...3).contains(list.count), Set(list).count == list.count,
+              list.allSatisfy({ BarLayer(rawValue: $0) != nil }) else {
+            throw ManifestError("layers lists 1 to 3 of \"behind\", \"glass\", \"front\", each once")
+        }
+        m.layers = BarLayer.allCases.filter { list.contains($0.rawValue) }
+        if let v = top["overflow"] {
+            guard let o = int(v), (0...120).contains(o) else { throw ManifestError("overflow must be whole points from 0 to 120") }
+            m.overflow = o
+        }
+        if let v = top["idle"] {
+            guard let i = int(v), [0, 10, 30].contains(i) else { throw ManifestError("idle must be 0, 10 or 30") }
+            m.idle = i
+        }
+        if !m.uses.contains("layout") { m.uses.append("layout") }      // a bar shader always has the elements
     }
 
     private static func parseText(_ t: [String: Any]) throws -> Text {

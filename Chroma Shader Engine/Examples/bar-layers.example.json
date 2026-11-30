@@ -1,0 +1,2 @@
+{ "contract": 1, "kind": "bar", "name": "Bar Layers", "layers": ["behind", "glass", "front"], "scale": 0.5, "overflow": 40, "idle": 30,
+  "uses": ["state", "touch"] }

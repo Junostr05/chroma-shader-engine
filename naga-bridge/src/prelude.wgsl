@@ -37,12 +37,14 @@ struct ChromaFrame {
     accent: vec4f,
     key: array<vec4f, 3>,
     paramSlots: array<vec4f, 8>,
+    //<lyrics-fields>
     lyricsReady: f32,
     lyricsTiming: f32,
     lyricIndex: f32,
     lyricCount: f32,
     lyricLines: array<vec4f, 4>,
     lyricWords: array<vec4f, 96>,
+    //</lyrics-fields>
     safeArea: vec4f,
     isTablet: f32,
     aspectRatio: f32,
@@ -322,6 +324,7 @@ fn chromaLabelTyped(uv: vec2f, slot: i32, rect: vec4f, shown: f32) -> vec4f {
 
 // ---- the player's elements (needs "layout" for real rects) ---------------------
 
+//<player-ids>
 const CHROMA_ELEMENT_COVER: i32 = 0;
 const CHROMA_ELEMENT_TITLE: i32 = 1;
 const CHROMA_ELEMENT_ARTIST: i32 = 2;
@@ -344,6 +347,7 @@ const CHROMA_ELEMENT_DEVICES: i32 = 18;
 const CHROMA_ELEMENT_SHARE: i32 = 19;
 const CHROMA_ELEMENT_CONTROLS: i32 = 20;
 const CHROMA_ELEMENT_LYRICS_CARD: i32 = 21;
+//</player-ids>
 const CHROMA_ELEMENTS: i32 = 32;
 
 // 1 inside the screen's safe area, 0 under the system's bars (needs "device").

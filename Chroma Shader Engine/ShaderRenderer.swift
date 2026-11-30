@@ -15,9 +15,21 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
     private weak var view: MTKView?
     private let queue: MTLCommandQueue
-    private let uniforms = FrameUniforms()
+    private let playerUniforms = FrameUniforms()
+    private let barUniforms = FrameUniforms(bar: true)
+    private var uniforms: FrameUniforms { bar == nil ? playerUniforms : barUniforms }
     private let sampler: MTLSamplerState
     private var pipeline: MTLRenderPipelineState?
+    /// Set instead of `pipeline` while a tab bar shader is loaded.
+    private(set) var bar: BarRenderer?
+    /// The tab bar mock-up a bar shader runs in.
+    var barScene: BarScene?
+    private var barSnapshot = BarSnapshot()
+    private var barLayerSize = CGSize.zero
+    private var barIdleSince: Double?
+    private var barDrawnTrack = ""
+    private var barInputs = 0
+    private var hasShader: Bool { pipeline != nil || bar != nil }
     private var blitPipeline: MTLRenderPipelineState?
     /// The same copy into 8-bit BGRA, for the video.
     private var blitPipeline8: MTLRenderPipelineState?
@@ -210,6 +222,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     /// Compiles `source` and, if it is valid, makes it the shader that is drawn. A failing shader leaves
     /// the previous one running.
     func setShader(_ source: String, manifest: ShaderManifest) -> ShaderFailure? {
+        if manifest.kind == .bar { return setBarShader(source, manifest: manifest) }
         let result = source.withCString { s in
             manifest.bridgeConfig.withCString { p in chroma_compile(s, p) }
         }
@@ -227,17 +240,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         let wantsPrevious = manifest.uses.contains("previous")
         var newStatePipeline: MTLRenderPipelineState?
         do {
-            let options = MTLCompileOptions()
-            options.fastMathEnabled = false         // the contract maps NaN to 0, so NaN must survive
-            if #available(macOS 15.0, *) {
-                switch ProcessInfo.processInfo.environment["CHROMA_MATH"] {
-                case "fast": options.mathMode = .fast
-                case "relaxed": options.mathMode = .relaxed
-                case "safe": options.mathMode = .safe
-                // Relaxed lets the compiler reorder and approximate but still honours NaN, which the contract maps to 0.
-                default: options.mathMode = .relaxed
-                }
-            }
+            let options = Self.compileOptions()
             let library = try device.makeLibrary(source: String(cString: msl), options: options)
             // SPIRV-Cross writes each entry point as its own source.
             let vsLibrary = try r.vertex_msl.map { try device.makeLibrary(source: String(cString: $0), options: options) } ?? library
@@ -254,6 +257,8 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
                 sd.colorAttachments[0].pixelFormat = .rgba32Float
                 newStatePipeline = try device.makeRenderPipelineState(descriptor: sd)
             }
+            bar = nil
+            governor.limits = Governor.Limits()
             pipeline = built
             pipelineFormat = d.colorAttachments[0].pixelFormat
         } catch {
@@ -272,6 +277,52 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         return nil
     }
 
+    private func setBarShader(_ source: String, manifest: ShaderManifest) -> ShaderFailure? {
+        let (loaded, failure) = BarRenderer.load(source: source, manifest: manifest, device: device, queue: queue,
+                                                 options: Self.compileOptions(), displayFormat: displayFormat)
+        guard let loaded else { return failure }
+        bar = loaded
+        pipeline = nil
+        statePipeline = nil
+        usesState = false
+        usesPrevious = false
+        pipelineFormat = displayFormat
+        uses = Set(manifest.uses)
+        manifestScale = manifest.scale
+        reportedHealth = .ok
+        governor.limits = .bar
+        governor.reset(fps: manifest.fps == 30 ? 30 : 60)
+        view?.preferredFramesPerSecond = governor.fps
+        feed.configure(manifest: manifest)
+        barScene?.overflow = manifest.overflow
+        barScene?.resetCounters()
+        barScene?.wake()
+        barIdleSince = nil
+        restartFrames()
+        return nil
+    }
+
+    private static func compileOptions() -> MTLCompileOptions {
+        let options = MTLCompileOptions()
+        options.fastMathEnabled = false         // the contract maps NaN to 0, so NaN must survive
+        if #available(macOS 15.0, *) {
+            switch ProcessInfo.processInfo.environment["CHROMA_MATH"] {
+            case "fast": options.mathMode = .fast
+            case "safe": options.mathMode = .safe
+            // Relaxed lets the compiler reorder and approximate but still honours NaN, which the contract maps to 0.
+            default: options.mathMode = .relaxed
+            }
+        }
+        return options
+    }
+
+    /// The phone a bar shader is shown on (an iPad has none) and its screen in points.
+    private var barDevice: DeviceProfile {
+        guard let p = player?.profile, !p.isTablet else { return DeviceProfile.all[0] }
+        return p
+    }
+    private var barScreen: CGSize { barDevice.size(landscape: player?.landscape ?? false) }
+
     /// Frame 0 again: a new shader or a new size. The previous frame starts out blank.
     private func restartFrames() {
         frameIndex = 0
@@ -279,6 +330,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         current = 0
         states = []
         stateIndex = 0
+        bar?.restart()
     }
 
     private func makeTargets(width: Int, height: Int) {
@@ -366,6 +418,10 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     /// the screen's pixels) and the governor's cut. Without a device, the view's own size.
     private func desiredDrawableSize(_ view: MTKView) -> CGSize {
         if let recordingSize { return recordingSize }      // recording draws at the video's own size
+        if bar != nil {                                    // the whole phone screen; the layers take `scale`
+            let k = barDevice.nativeScale
+            return CGSize(width: (barScreen.width * k).rounded(), height: (barScreen.height * k).rounded())
+        }
         if fillsScreen {
             let k = (view.window?.backingScaleFactor ?? 2) * CGFloat(manifestScale * governor.scaleFactor)
             return CGSize(width: max((view.bounds.width * k).rounded(), 64), height: max((view.bounds.height * k).rounded(), 64))
@@ -376,6 +432,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     }
 
     private func stopShader() {
+        bar = nil
         pipeline = nil
         statePipeline = nil
     }
@@ -407,7 +464,8 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             return
         }
         resizingForRecording = false
-        guard let pipeline, let drawable = view.currentDrawable, var display = view.currentRenderPassDescriptor,
+        if bar != nil && barIsIdle(view) { return }
+        guard hasShader, let drawable = view.currentDrawable, var display = view.currentRenderPassDescriptor,
               let commands = queue.makeCommandBuffer() else { return }
         let screenDescriptor = display          // the real screen, which `display` may be swapped away from
         // A requested picture is drawn into a texture of its own instead of the screen, in this very frame.
@@ -451,16 +509,22 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         }
         updateSound(spectrum: heard.spectrum, wave: heard.wave)
         let tAudio = CACurrentMediaTime()
-        let pf = devicePlayer?.frameData(now: now, deltaTime: dt) ?? PlayerFrame()
+        let pf = bar != nil ? stepBar(deltaTime: dt, now: now) : (devicePlayer?.frameData(now: now, deltaTime: dt) ?? PlayerFrame())
         let tPlayer = CACurrentMediaTime()
         // Points are the device's: the drawn area is that many pixels across.
-        let ppp: Float = devicePlayer.map { Float(view.drawableSize.width / $0.pointsSize.width) }
+        var ppp: Float = devicePlayer.map { Float(view.drawableSize.width / $0.pointsSize.width) }
             ?? (recordingSize != nil && view.bounds.width > 0 ? Float(view.drawableSize.width / view.bounds.width)
                 : Float(view.window?.backingScaleFactor ?? 2))
-        let track = feed.update(deltaTime: dt, heard: heard, pixelsPerPoint: CGFloat(ppp), resolution: view.drawableSize)
+        var shaderSize = view.drawableSize
+        if bar != nil {                 // a bar shader's pixels: the canvas at `scale` of the screen's
+            ppp = Float(view.drawableSize.width / barScreen.width * CGFloat(manifestScale * governor.scaleFactor))
+            shaderSize = barSize(pixelsPerPoint: ppp)
+        }
+        let track = feed.update(deltaTime: dt, heard: heard, pixelsPerPoint: CGFloat(ppp), resolution: shaderSize)
         upload(track)
         let tTrack = CACurrentMediaTime()
-        fillFrame(size: view.drawableSize, deltaTime: dt, heard: heard, track: track, player: pf, pixelsPerPoint: ppp)
+        fillFrame(size: shaderSize, deltaTime: dt, heard: heard, track: track, player: pf, pixelsPerPoint: ppp)
+        if bar != nil { fillBar(pixelsPerPoint: ppp) }
         let tFill = CACurrentMediaTime()
         if debugLog {
             debugClock += dt
@@ -495,7 +559,16 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
 
         runBenchmarkIfAsked(view)
         if recorder == nil { calibrateIfNeeded(view) }        // the recording's size says nothing about the preview's
-        guard encode(into: commands, display: display) else { captureWaiter?.resume(returning: nil); return }
+        // A bar shader's layers go in a command buffer of their own, so the GPU time measured is the shader's and not the
+        // mock screen's around it.
+        guard let work = bar == nil ? commands : queue.makeCommandBuffer(), encode(into: work, display: display) else {
+            captureWaiter?.resume(returning: nil); return
+        }
+        if let bar, let scene = barScene {
+            let np = feed.nowPlaying
+            bar.composite(into: commands, display: display, width: width, height: height, snapshot: barSnapshot, hidden: scene.hiddenLayers,
+                          title: np.track?.title ?? "Nothing playing", artist: np.track?.artist ?? "Chroma", cover: np.artwork)
+        }
         if let recordTexture, let rec = recorder, let blitPipeline,
            let out = commands.makeRenderCommandEncoder(descriptor: screenDescriptor) {
             out.setRenderPipelineState(blitPipeline)
@@ -539,7 +612,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             }
         }
 
-        commands.addCompletedHandler { [weak self] cb in
+        work.addCompletedHandler { [weak self] cb in
             let t = cb.gpuEndTime - cb.gpuStartTime
             let failed = cb.status == .error
             let error = cb.error as NSError?
@@ -562,6 +635,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
                                slowestMs: gpuHistory.max() ?? 0, fps: measuredFPS, targetFPS: governor.fps,
                                history: gpuHistory.suffix(90).map { Float($0) }))
         }
+        if work !== commands { work.commit() }
         commands.present(drawable)
         commands.commit()
         frameIndex &+= 1
@@ -590,6 +664,13 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
 
     /// The state pass, the shader's own pass and, for a shader that reads its last frame, the copy to the screen.
     private func encode(into commands: MTLCommandBuffer, display: MTLRenderPassDescriptor) -> Bool {
+        if let bar {
+            return bar.encodeLayers(into: commands, width: Int(barLayerSize.width), height: Int(barLayerSize.height),
+                                    blank: blankPrevious, blankState: blankState) { encoder, layer, previous, state in
+                barUniforms.set("barLayer", layer.index)
+                bind(encoder, previous: previous, state: state)
+            }
+        }
         guard let pipeline else { return false }
         // The state pass first: chromaUpdate for each of the 16 slots, reading last frame's state.
         if usesState, let statePipeline {
@@ -654,7 +735,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
     func startRecording(to url: URL, resolution: RecordResolution = .current, codec: RecordCodec = .current) -> Bool {
         guard recorder == nil, let view else { return false }
         let withAudio = audio.source != .testSignal
-        let size = resolution.size(for: devicePlayer?.pointsSize ?? view.bounds.size)
+        let size = resolution.size(for: bar != nil ? barScreen : (devicePlayer?.pointsSize ?? view.bounds.size))
         guard let rec = PreviewRecorder(url: url, width: Int(size.width), height: Int(size.height), fps: min(governor.fps, PreviewRecorder.maxFPS),
                                         codec: codec, audioSampleRate: withAudio ? audio.captureRate : nil) else { return false }
         recordingSize = size
@@ -692,7 +773,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
 
     /// A PNG of the next frame (at most 900 px wide), or nil when nothing is drawing.
     func capturePreview(maxWidth: Int = 900) async -> Data? {
-        guard pipeline != nil, !paused, captureWaiter0 == nil else { return nil }
+        guard hasShader, !paused, captureWaiter0 == nil else { return nil }
         captureMaxWidth = maxWidth
         return await withCheckedContinuation { (c: CheckedContinuation<Data?, Never>) in
             captureWaiter0 = c
@@ -814,14 +895,15 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
 
     /// GPU time per frame at full clock for each draw scale (a share of the device's native pixels), median of a few dozen frames.
     func benchmark(scales: [Double]) -> [(scale: Double, width: Int, height: Int, ms: Double)] {
-        guard pipeline != nil, let player, !benchmarkRunning else { return [] }
+        guard hasShader, let player, !benchmarkRunning else { return [] }
         benchmarkRunning = true
         paused = true
         defer { benchmarkRunning = false; paused = false }
         var out: [(Double, Int, Int, Double)] = []
         for t in scales {
-            let size = CGSize(width: (player.pointsSize.width * player.profile.nativeScale * t).rounded(),
-                              height: (player.pointsSize.height * player.profile.nativeScale * t).rounded())
+            let points = bar == nil ? player.pointsSize : barScreen
+            let native = bar == nil ? player.profile.nativeScale : barDevice.nativeScale
+            let size = CGSize(width: (points.width * native * t).rounded(), height: (points.height * native * t).rounded())
             guard size.width >= 16, size.height >= 16 else { continue }
             var times = measureFullClock(size: size, maxFrames: 46, skip: 10, timeLimit: 2).sorted()
             if times.isEmpty { break }
@@ -856,11 +938,21 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             let heard = audio.update(deltaTime: dt)
             motionTime += dt * heard.motionRate
             updateSound(spectrum: heard.spectrum, wave: heard.wave)
-            let pf = player?.frameData(now: CACurrentMediaTime(), deltaTime: dt) ?? PlayerFrame()
-            let ppp: Float = player.map { Float(size.width / $0.pointsSize.width) } ?? 2
-            let track = feed.update(deltaTime: dt, heard: heard, pixelsPerPoint: CGFloat(ppp), resolution: size)
+            let isBar = bar != nil
+            let pf = isBar ? stepBar(deltaTime: dt, now: CACurrentMediaTime()) : (player?.frameData(now: CACurrentMediaTime(), deltaTime: dt) ?? PlayerFrame())
+            var ppp: Float = player.map { Float(size.width / $0.pointsSize.width) } ?? 2
+            var shaderSize = size
+            if isBar {
+                // `size` is the screen drawn: at a calibration its pixels, scaled to the shader's.
+                let screenScale = size.width / barScreen.width
+                let isScreen = abs(screenScale - barDevice.nativeScale) < 0.01 && !benchmarkRunning
+                ppp = Float(screenScale * (isScreen ? CGFloat(manifestScale * governor.scaleFactor) : 1))
+                shaderSize = barSize(pixelsPerPoint: ppp)
+            }
+            let track = feed.update(deltaTime: dt, heard: heard, pixelsPerPoint: CGFloat(ppp), resolution: shaderSize)
             upload(track)
-            fillFrame(size: size, deltaTime: dt, heard: heard, track: track, player: pf, pixelsPerPoint: ppp)
+            fillFrame(size: shaderSize, deltaTime: dt, heard: heard, track: track, player: pf, pixelsPerPoint: ppp)
+            if isBar { fillBar(pixelsPerPoint: ppp) }
             guard let cb = queue.makeCommandBuffer(), encode(into: cb, display: pass) else { break }
             cb.commit()
             cb.waitUntilCompleted()
@@ -903,6 +995,77 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
                      mean * 1000, (times.isEmpty ? 0 : times[times.count / 2]) * 1000, (times.first ?? 0) * 1000, times.count,
                      view.drawableSize.width, view.drawableSize.height), stderr)
         exit(0)
+    }
+
+    // MARK: tab bar
+
+    private func stepBar(deltaTime dt: Float, now: Double) -> PlayerFrame {
+        guard let scene = barScene, let player else { return PlayerFrame() }
+        let np = feed.nowPlaying
+        let progress = np.track.map { $0.duration > 0 ? min(np.currentPosition() / $0.duration, 1) : 0 } ?? 0
+        barSnapshot = scene.step(profile: barDevice, landscape: player.landscape, deltaTime: dt, now: now, progress: progress)
+        return scene.playerFrame(barSnapshot, profile: barDevice, landscape: player.landscape, tilt: player.tilt)
+    }
+
+    /// The layers' size in pixels.
+    private func barSize(pixelsPerPoint: Float) -> CGSize {
+        let c = barSnapshot.canvas.size
+        barLayerSize = CGSize(width: max((c.width * CGFloat(pixelsPerPoint)).rounded(), 8), height: max((c.height * CGFloat(pixelsPerPoint)).rounded(), 8))
+        return barLayerSize
+    }
+
+    private func fillBar(pixelsPerPoint: Float) {
+        let u = barUniforms, s = barSnapshot
+        func put(_ name: String, _ v: SIMD4<Float>) { u.set(name, floats: [v.x, v.y, v.z, v.w]) }
+        u.set("barContracted", s.contracted)
+        u.set("barHandOff", s.handOff)
+        u.set("barShown", s.shown)
+        put("barCanvas", SIMD4(Float(s.canvas.width), Float(s.canvas.height), s.overflow, pixelsPerPoint))
+        put("barRect", s.barRect)
+        put("barTab", s.tab)
+        put("barPress", s.press)
+        put("barMorph", s.morph)
+        put("barInfo", s.info)
+        put("barTrack", s.trackInfo)
+        for i in 0..<8 { u.set("barRadii", floats: Array(s.radii[i * 4..<i * 4 + 4]), element: i) }
+    }
+
+    /// C10: paused or with nothing playing, the bar draws on for 1.6 s and then at `idle` frames a second (0 keeps the
+    /// last frame); a touch wakes it for 3 s. With Reduce Motion it keeps its first frame and draws one per track.
+    private func barIsIdle(_ view: MTKView) -> Bool {
+        guard let bar, let scene = barScene, recorder == nil, captureWaiter0 == nil, frameIndex > 2 else {
+            barIdleSince = nil
+            return false
+        }
+        let now = CACurrentMediaTime()
+        // Anything changed from outside (a slider, a value set by hand, the sound's source, the device or the size of
+        // the picture) must be seen even while nothing plays.
+        var hasher = Hasher()
+        hasher.combine(paramSlots)
+        for (field, value) in audio.overrides.sorted(by: { $0.key.rawValue < $1.key.rawValue }) { hasher.combine(field.rawValue); hasher.combine(value) }
+        hasher.combine(audio.source.rawValue)
+        hasher.combine(view.drawableSize.width); hasher.combine(view.drawableSize.height)
+        if let player { hasher.combine(player.profile); hasher.combine(player.landscape); hasher.combine(player.tilt.x); hasher.combine(player.tilt.y) }
+        let inputs = hasher.finalize()
+        if inputs != barInputs { barInputs = inputs; scene.wake() }
+        // C10: nothing is drawn while the player is held fully open over the bar.
+        if scene.handOff >= 1, barSnapshot.handOff >= 1 { return true }
+        let np = feed.nowPlaying
+        let track = np.track?.title ?? ""
+        let changedTrack = track != barDrawnTrack
+        barDrawnTrack = track
+        let awake = now < scene.wakeUntil || barSnapshot.moving
+        if scene.reduceMotion { return !awake && !changedTrack }
+        let playing = np.track == nil ? true : np.playing
+        if playing || awake || changedTrack {
+            if barIdleSince != nil { view.preferredFramesPerSecond = governor.fps; barIdleSince = nil }
+            return false
+        }
+        guard let since = barIdleSince else { barIdleSince = now; return false }
+        guard now - since > 1.6 else { return false }
+        if bar.manifest.idle == 0 { return true }
+        view.preferredFramesPerSecond = bar.manifest.idle
+        return false
     }
 
     private func upload(_ t: TrackFeed.Frame) {
@@ -1009,13 +1172,15 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         u.set("beatConfidence", heard.beatConfidence)
         u.set("textReady", track.textReady)
         u.set("textAspect", floats: [track.textAspect.x, track.textAspect.y, track.textAspect.z, 0])
-        easedLyricsReady += (track.lyricsReady - easedLyricsReady) * (1 - exp(-deltaTime / 0.13))
-        u.set("lyricsReady", easedLyricsReady)
-        u.set("lyricsTiming", track.lyricsTiming)
-        u.set("lyricIndex", track.lyricIndex)
-        u.set("lyricCount", track.lyricCount)
-        for r in 0..<4 { u.set("lyricLines", floats: [track.lyricLines[r].x, track.lyricLines[r].y, track.lyricLines[r].z, track.lyricLines[r].w], element: r) }
-        for i in 0..<96 { let w = track.lyricWords[i]; u.set("lyricWords", floats: [w.x, w.y, w.z, w.w], element: i) }
+        if bar == nil {                  // a bar shader has the bar block in these bytes
+            easedLyricsReady += (track.lyricsReady - easedLyricsReady) * (1 - exp(-deltaTime / 0.13))
+            u.set("lyricsReady", easedLyricsReady)
+            u.set("lyricsTiming", track.lyricsTiming)
+            u.set("lyricIndex", track.lyricIndex)
+            u.set("lyricCount", track.lyricCount)
+            for r in 0..<4 { u.set("lyricLines", floats: [track.lyricLines[r].x, track.lyricLines[r].y, track.lyricLines[r].z, track.lyricLines[r].w], element: r) }
+            for i in 0..<96 { let w = track.lyricWords[i]; u.set("lyricWords", floats: [w.x, w.y, w.z, w.w], element: i) }
+        }
         for i in 0..<8 {
             let r = track.labelRects[i], s = track.labelSizes[i]
             u.set("labelRects", floats: [r.x, r.y, r.z, r.w], element: i)

@@ -23,6 +23,7 @@ nonisolated final class LoopbackHTTPServer: @unchecked Sendable {
 
     /// Tries `port`, then the next ones; returns the port it listens on.
     func start(preferredPort: UInt16, handler: @escaping Handler) -> UInt16? {
+        stop()                                  // never two listeners
         for offset in 0..<20 {
             let port = preferredPort + UInt16(offset)
             guard let nwPort = NWEndpoint.Port(rawValue: port) else { continue }
@@ -51,9 +52,14 @@ nonisolated final class LoopbackHTTPServer: @unchecked Sendable {
         return nil
     }
 
+    /// Returns once the port is free, so starting again takes the same one.
     func stop() {
-        listener?.cancel()
+        guard let old = listener else { return }
         listener = nil
+        let closed = DispatchSemaphore(value: 0)
+        old.stateUpdateHandler = { s in if case .cancelled = s { closed.signal() } }
+        old.cancel()
+        _ = closed.wait(timeout: .now() + 1)
     }
 
     private final class Box<T>: @unchecked Sendable {

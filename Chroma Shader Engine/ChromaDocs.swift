@@ -1,28 +1,33 @@
 import Foundation
 
-/// The Chroma documentation agents get. The built-in text (ChromaSpec) unless the user pasted a newer one in the settings.
+/// The Chroma documentation agents get, one per shader kind: the built-in text unless the user pasted a newer one in
+/// the settings.
 @MainActor
 enum ChromaDocs {
-    private static var url: URL { MCPService.supportFolder.appendingPathComponent("chroma-docs.md") }
+    private static func url(_ kind: ShaderKind) -> URL {
+        MCPService.supportFolder.appendingPathComponent(kind == .player ? "chroma-docs.md" : "chroma-docs-bar.md")
+    }
 
-    static var custom: String? {
-        guard let t = try? String(contentsOf: url, encoding: .utf8), !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    static func builtIn(_ kind: ShaderKind) -> String { kind == .player ? ChromaSpec.text : ChromaBarSpec.text }
+
+    static func custom(_ kind: ShaderKind) -> String? {
+        guard let t = try? String(contentsOf: url(kind), encoding: .utf8), !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return t
     }
-    static var current: String { custom ?? ChromaSpec.text }
-    static var isCustom: Bool { custom != nil }
-    static var updatedAt: Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    static func current(_ kind: ShaderKind) -> String { custom(kind) ?? builtIn(kind) }
+    static func isCustom(_ kind: ShaderKind) -> Bool { custom(kind) != nil }
+    static func updatedAt(_ kind: ShaderKind) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url(kind).path))?[.modificationDate] as? Date
     }
 
-    static func save(_ text: String) {
+    static func save(_ text: String, _ kind: ShaderKind) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed == ChromaSpec.text.trimmingCharacters(in: .whitespacesAndNewlines) { resetToBuiltIn(); return }
+        if trimmed.isEmpty || trimmed == builtIn(kind).trimmingCharacters(in: .whitespacesAndNewlines) { resetToBuiltIn(kind); return }
         try? FileManager.default.createDirectory(at: MCPService.supportFolder, withIntermediateDirectories: true)
-        try? text.write(to: url, atomically: true, encoding: .utf8)
+        try? text.write(to: url(kind), atomically: true, encoding: .utf8)
     }
 
-    static func resetToBuiltIn() { try? FileManager.default.removeItem(at: url) }
+    static func resetToBuiltIn(_ kind: ShaderKind) { try? FileManager.default.removeItem(at: url(kind)) }
 }
 
 /// The user's own wishes for every shader (taste, rules, habits), in free text. Agents get it ahead of the documentation:

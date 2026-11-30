@@ -29,12 +29,17 @@ enum ShaderValidation {
             if !added.isEmpty { notes.append("turned on automatically: " + added.joined(separator: ", ")) }
             let params = manifest.addMissingParams(from: source)
             if !params.isEmpty { notes.append("params not in the manifest, made 0...1 sliders: " + params.joined(separator: ", ")) }
-            let result = source.withCString { s in manifest.bridgeConfig.withCString { c in chroma_compile(s, c) } }
-            guard let result else { return Check(ok: false, message: "the compiler returned nothing", file: "shader.wgsl") }
-            defer { chroma_compile_free(result) }
-            if let error = result.pointee.error {
-                return Check(ok: false, message: String(cString: error), line: Int(result.pointee.error_line),
-                             column: Int(result.pointee.error_column), file: "shader.wgsl", notes: notes)
+            // A tab bar shader is compiled once for each layer it lists.
+            let entries: [BarLayer?] = manifest.kind == .bar ? manifest.layers : [nil]
+            for entry in entries {
+                let config = manifest.bridgeConfig(entry: entry)
+                let result = source.withCString { s in config.withCString { c in chroma_compile(s, c) } }
+                guard let result else { return Check(ok: false, message: "the compiler returned nothing", file: "shader.wgsl") }
+                defer { chroma_compile_free(result) }
+                if let error = result.pointee.error {
+                    return Check(ok: false, message: String(cString: error), line: Int(result.pointee.error_line),
+                                 column: Int(result.pointee.error_column), file: "shader.wgsl", notes: notes)
+                }
             }
             return Check(ok: true, notes: notes)
         } catch {

@@ -1,3 +1,4 @@
+import QuartzCore
 import Foundation
 import AppKit
 
@@ -69,6 +70,11 @@ enum MCPMore {
                       "Sets the sound the shaders hear: \"system\" (what the Mac plays), \"test\" (the fixed 120 bpm signal) or \"file\" (an audio file the app plays, with path).",
                       MCPTools.schema(["source": ["type": "string", "enum": ["system", "test", "file"], "description": "Where the sound comes from."],
                                        "path": MCPTools.string("Absolute path of the audio file (for source=file).")], required: ["source"])),
+        MCPTools.tool("set_bar", "Set the tab bar preview's state",
+                      "For a tab bar shader: puts the mock bar into a state so it can be looked at (then capture_preview). All fields are optional.",
+                      MCPTools.schema(["contracted": MCPTools.bool("The bar contracted."), "tab": MCPTools.integer("The lit tab, 0 to 2."),
+                                       "capsule": MCPTools.bool("The mini player shown."), "slidAway": MCPTools.bool("The bar slid away."),
+                                       "handOff": num("0…1, the player opening from the capsule."), "scroll": num("Points to scroll the page behind (negative: back).")])),
         MCPTools.tool("set_live_values", "Set values the shader hears by hand",
                       "Overrides values of the sound the shader receives (level, bass, mid, treble, energy, brightness, beat 0…1, bpm 0…200), like the Live values in the inspector. release=true gives them all up first.",
                       MCPTools.schema(["values": ["type": "object", "description": "{ field: number, … }"],
@@ -118,6 +124,16 @@ enum MCPMore {
                 store.audioSource = on ? .testSignal : .system
                 return t(on ? "The shaders now hear the fixed test signal (120 bpm). While it is on, recordings (the user's own too) have no sound: switch it off with enabled=false when you are done." : "The shaders hear the real system audio again.")
             case "set_audio_source": return t(try setAudioSource(a, store))
+            case "set_bar":
+                let scene = store.barScene
+                if let v = a["capsule"] as? Bool { scene.capsuleShown = v }
+                if let v = a["slidAway"] as? Bool { scene.slidAway = v }
+                if let v = (a["handOff"] as? Double) ?? (a["handOff"] as? Int).map(Double.init) { scene.handOff = min(max(v, 0), 1) }
+                if let v = (a["scroll"] as? Double) ?? (a["scroll"] as? Int).map(Double.init) { scene.scroll(by: CGFloat(v)) }
+                if let v = a["contracted"] as? Bool { scene.contractedTarget = v }
+                if let v = (a["tab"] as? Int) ?? (a["tab"] as? Double).map(Int.init) { scene.select(v, now: CACurrentMediaTime()) }
+                return t(store.kind == .bar ? "Set. Give the springs half a second before capturing."
+                                            : "Set, but the open shader is not a tab bar shader.")
             case "set_live_values":
                 if (a["release"] as? Bool) == true { store.releaseOverrides() }
                 for (k, v) in (a["values"] as? [String: Any]) ?? [:] {
@@ -444,7 +460,9 @@ enum MCPMore {
     static func resources(_ store: ShaderStore?) -> [[String: Any]] {
         var list: [[String: Any]] = [["uri": "chroma://docs/shader-contract", "name": "chroma-shader-docs", "title": "Chroma shader documentation",
                                       "mimeType": "text/markdown",
-                                      "description": "The complete Chroma shader contract: function, frame inputs, helpers, manifest, libraries, params."]]
+                                      "description": "The complete Chroma shader contract: function, frame inputs, helpers, manifest, libraries, params."],
+                                     ["uri": "chroma://docs/tab-bar-shaders", "name": "chroma-tab-bar-docs", "title": "Chroma tab bar shader documentation",
+                                      "mimeType": "text/markdown", "description": "The tab bar shader contract (Part C) with the parts it builds on."]]
         if let store {
             store.library.scan()
             for item in store.library.items {
@@ -458,6 +476,7 @@ enum MCPMore {
 
     static func readResource(_ uri: String, _ store: ShaderStore?) -> String? {
         if uri == "chroma://docs/shader-contract" { return MCPTools.reference }
+        if uri == "chroma://docs/tab-bar-shaders" { return MCPTools.reference(.bar) }
         let prefix = "chroma://shader/"
         guard uri.hasPrefix(prefix), let store, let name = String(uri.dropFirst(prefix.count)).removingPercentEncoding,
               let item = store.library.item(named: name), let f = try? store.currentFiles(of: item) else { return nil }

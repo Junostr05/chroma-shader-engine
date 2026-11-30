@@ -18,6 +18,11 @@ final class ShaderStore {
     let player = PlayerModel()
 
     var selected: ShaderItem?
+    /// The sidebar's tab: which kind of shader is listed and made.
+    var sidebarKind = ShaderKind.player
+    /// The kind of the shader that is running.
+    var kind = ShaderKind.player
+    let barScene = BarScene()
     var source = ""
     var manifestJSON = ""
     var dirty = false
@@ -89,7 +94,7 @@ final class ShaderStore {
     /// The shader alone on the whole screen (Escape ends it).
     func toggleVisualizer() {
         if visualizer.isOn { visualizer.exit() }
-        else if let shaderView, let renderer { visualizer.enter(view: shaderView, renderer: renderer) }
+        else if kind == .player, let shaderView, let renderer { visualizer.enter(view: shaderView, renderer: renderer) }
     }
 
     @ObservationIgnored weak var renderer: ShaderRenderer? {
@@ -97,6 +102,8 @@ final class ShaderStore {
             renderer?.audio.source = audioSource
             renderer?.audio.overrides = audioOverrides
             renderer?.player = player
+            renderer?.barScene = barScene
+            barScene.nowPlaying = renderer?.feed.nowPlaying
             player.nowPlaying = renderer?.feed.nowPlaying
             renderer?.onAudio = { [weak self] status, level in
                 guard let self else { return }
@@ -152,6 +159,9 @@ final class ShaderStore {
         movedManifest = false
         guard let files = library.read(item) else { return }
         selected = item
+        let itsKind = ShaderKind.of(manifestJSON: files.manifest)
+        if sidebarKind != itsKind { sidebarKind = itsKind }
+        UserDefaults.standard.set(item.id, forKey: "lastShader." + sidebarKind.rawValue)
         source = files.source
         manifestJSON = files.manifest
         dirty = false
@@ -168,9 +178,19 @@ final class ShaderStore {
         refreshHistory()
     }
 
+    /// The sidebar's tab was chosen: open the shader last open there.
+    func showKind(_ kind: ShaderKind) {
+        sidebarKind = kind
+        guard selected == nil || ShaderKind.of(manifestJSON: manifestJSON) != kind else { return }
+        let items = library.items.filter { $0.kind == kind }
+        let last = UserDefaults.standard.string(forKey: "lastShader." + kind.rawValue)
+        if let item = items.first(where: { $0.id == last }) ?? items.first { select(item) }
+    }
+
     func newShader() {
         if dirty { save() }
-        if let item = try? library.create(name: "New Shader") {
+        let name = sidebarKind == .bar ? "New Bar Shader" : "New Shader"
+        if let item = try? library.create(name: name, manifest: sidebarKind.defaultManifest(name: name), source: sidebarKind.template) {
             loadFiles(item)
             apply(keepValues: false)
         }
@@ -261,6 +281,8 @@ final class ShaderStore {
             failureInManifest = false
             failure = renderer.setShader(source, manifest: manifest)
             if failure == nil {
+                kind = manifest.kind
+                if kind == .bar && visualizer.isOn { visualizer.exit() }
                 costMap = nil; showCostMap = false; summaryState = .idle; findings = []
                 var fresh = ParamControl.controls(for: manifest)
                 if keepValues {
