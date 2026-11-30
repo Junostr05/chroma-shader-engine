@@ -4,6 +4,8 @@ A native macOS app for writing audio-reactive shaders for Chroma and seeing them
 
 > **Work in progress.** More shader types will be added soon. I will try my best to keep the app up to date.
 
+![A player shader running in the app: shader list, phone preview, code editor and parameters](docs/screenshots/player.png)
+
 ## Big feature: connect your AI agent (MCP)
 
 The app has a built-in MCP server, so an agent such as Claude Code or Codex can work on your shaders with you, directly in the running app. It can:
@@ -28,6 +30,12 @@ The switch above the shader list chooses what you are making. The preview, inspe
 The tab bar contract is in [docs/contract/tab-bar-shaders.md](docs/contract/tab-bar-shaders.md). The documentation for each type is also in the app under Settings.
 
 The tab bar preview is an approximation: the glass is imitated, the contracted and landscape layouts are estimated, and the cost map is available for player shaders only.
+
+![A tab bar shader: the tab bar and mini player over a mock app page](docs/screenshots/tab-bar.png)
+
+Player shaders can also draw the cover, the title and the lyrics themselves:
+
+![The Now Playing example with cover and lyrics](docs/screenshots/lyrics.png)
 
 ## Features
 
