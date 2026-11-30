@@ -60,6 +60,7 @@ final class ShaderStore {
     }
     var isRecording = false
     var recordingStart = Date()
+    var recordingSilent = false
     @ObservationIgnored var recordingTemp: URL?
     /// Which file the editor shows.
     var editorFile: EditorFile = .shader
@@ -486,12 +487,32 @@ extension ShaderStore {
 
     /// Starts recording the preview (and the sound) to a temporary file; stopping asks where to keep it.
     func startRecording() {
-        guard let renderer, !isRecording, failure == nil else { return }
+        guard let renderer, !isRecording, failure == nil, confirmSilentRecording() else { return }
+        recordingSilent = audioSource == .testSignal
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("chroma-\(UUID().uuidString).mp4")
         guard renderer.startRecording(to: temp) else { return }
         recordingTemp = temp
         recordingStart = Date()
         isRecording = true
+    }
+
+    /// With the test signal on a recording has no sound, which is easy to miss (an agent may have switched it on):
+    /// ask first. False when the user cancels.
+    private func confirmSilentRecording() -> Bool {
+        guard audioSource == .testSignal else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = tr("The recording would have no sound", "Die Aufnahme hätte keinen Ton")
+        alert.informativeText = tr("The test signal is on. Switch to the system audio to record what you hear.",
+                                   "Das Testsignal ist an. Wechsle auf den Systemton, um mitzunehmen, was du hörst.")
+        alert.addButton(withTitle: tr("Use System Audio and Record", "Systemton nehmen und aufnehmen"))
+        alert.addButton(withTitle: tr("Record Without Sound", "Ohne Ton aufnehmen"))
+        alert.addButton(withTitle: tr("Cancel", "Abbrechen")).keyEquivalent = "\u{1b}"
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: audioSource = .system; return true
+        case .alertSecondButtonReturn: return true
+        default: return false
+        }
     }
 
     func stopRecording() {
@@ -527,6 +548,7 @@ extension ShaderStore {
         guard let renderer, !isRecording, failure == nil,
               renderer.startRecording(to: url, resolution: resolution, codec: codec) else { return false }
         isRecording = true
+        recordingSilent = audioSource == .testSignal
         recordingStart = Date()
         try? await Task.sleep(for: .seconds(seconds))
         return await withCheckedContinuation { c in

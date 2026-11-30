@@ -154,7 +154,13 @@ struct PreviewPane: View {
             device
                 .padding(EdgeInsets(top: 28, leading: 28, bottom: 46, trailing: 28))
         }
-        .overlay(alignment: .bottom) { StatusPill(store: store).padding(.bottom, 12) }
+        .overlay(alignment: .bottom) {
+            HStack(spacing: 8) {
+                StatusPill(store: store)
+                if store.audioSource == .testSignal { TestSignalPill(store: store) }
+            }
+            .padding(.bottom, 12)
+        }
         .overlay(alignment: .topTrailing) {
             HStack(spacing: 8) {
                 Button { store.toggleRecording() } label: {
@@ -179,7 +185,7 @@ struct PreviewPane: View {
             .padding(10)
         }
         .overlay(alignment: .top) {
-            if store.isRecording { RecordingPill(start: store.recordingStart).padding(.top, 14) }
+            if store.isRecording { RecordingPill(start: store.recordingStart, silent: store.recordingSilent).padding(.top, 14) }
         }
     }
 
@@ -245,9 +251,32 @@ struct StatusPill: View {
     }
 }
 
+/// Shown while the shaders hear the test signal: recordings are silent then. A click goes back to the system audio.
+struct TestSignalPill: View {
+    let store: ShaderStore
+
+    var body: some View {
+        Button { store.audioSource = .system } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "speaker.slash.fill")
+                Text(tr("Test signal, no sound in recordings", "Testsignal, Aufnahmen ohne Ton"))
+            }
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .glassCapsule()
+        }
+        .buttonStyle(.plain)
+        .disabled(store.isRecording)
+        .help(tr("Click to use the system audio again", "Klicken, um wieder den Systemton zu nehmen"))
+    }
+}
+
 /// "● 00:12" while the preview is being recorded.
 struct RecordingPill: View {
     let start: Date
+    var silent = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { context in
@@ -255,6 +284,7 @@ struct RecordingPill: View {
             HStack(spacing: 6) {
                 Circle().fill(.red).frame(width: 8, height: 8)
                 Text(String(format: "%02d:%02d", seconds / 60, seconds % 60)).font(.caption.monospacedDigit())
+                if silent { Text(tr("no sound", "ohne Ton")).font(.caption).foregroundStyle(.orange) }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)

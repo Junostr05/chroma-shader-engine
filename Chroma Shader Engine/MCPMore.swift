@@ -116,7 +116,7 @@ enum MCPMore {
             case "set_test_audio":
                 let on = (a["enabled"] as? Bool) ?? false
                 store.audioSource = on ? .testSignal : .system
-                return t(on ? "The shaders now hear the fixed test signal (120 bpm)." : "The shaders hear the real system audio again.")
+                return t(on ? "The shaders now hear the fixed test signal (120 bpm). While it is on, recordings (the user's own too) have no sound: switch it off with enabled=false when you are done." : "The shaders hear the real system audio again.")
             case "set_audio_source": return t(try setAudioSource(a, store))
             case "set_live_values":
                 if (a["release"] as? Bool) == true { store.releaseOverrides() }
@@ -338,13 +338,14 @@ enum MCPMore {
             details = String(format: " %d × %d px, %.0f Mbit/s target, %.0f frames per second.",
                              r.width, r.height, Double(r.bitRate) / 1_000_000, Double(r.frames) / seconds)
         }
+        if store.recordingSilent { details += " No sound: the test signal is on." }
         return MCPTools.text("Recorded \(Int(seconds)) s to \(url.path) (\(size / 1024) KB).\(details)")
     }
 
     private static func setAudioSource(_ a: [String: Any], _ store: ShaderStore) throws -> String {
         switch try MCPTools.str(a, "source") {
         case "system": store.audioSource = .system; return "The shaders hear the system audio."
-        case "test": store.audioSource = .testSignal; return "The shaders hear the fixed test signal."
+        case "test": store.audioSource = .testSignal; return "The shaders hear the fixed test signal. While it is on, recordings (the user's own too) have no sound: switch back to system when you are done."
         case "file":
             let path = try MCPTools.str(a, "path")
             guard FileManager.default.fileExists(atPath: path) else { throw AgentError.message("No file at \(path).") }
