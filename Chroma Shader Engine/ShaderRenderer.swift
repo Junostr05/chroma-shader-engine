@@ -476,7 +476,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             let cd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: outputFormat, width: Int(view.drawableSize.width),
                                                               height: Int(view.drawableSize.height), mipmapped: false)
             cd.usage = [.renderTarget]
-            cd.storageMode = .shared
+            cd.storageMode = device.readbackStorageMode
             if let t = device.makeTexture(descriptor: cd) {
                 let pd = MTLRenderPassDescriptor()
                 pd.colorAttachments[0].texture = t
@@ -542,7 +542,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             if recordTextures.count != 3 || recordTextures[0].width != width || recordTextures[0].height != height || recordTextures[0].pixelFormat != outputFormat {
                 let rd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: outputFormat, width: width, height: height, mipmapped: false)
                 rd.usage = [.renderTarget, .shaderRead]
-                rd.storageMode = .shared
+                rd.storageMode = device.readbackStorageMode
                 recordTextures = (0..<3).compactMap { _ in device.makeTexture(descriptor: rd) }
             }
             if recordTextures.count == 3 {
@@ -582,7 +582,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             if recordBGRA.count != 3 || recordBGRA[0].width != width || recordBGRA[0].height != height {
                 let bd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
                 bd.usage = [.renderTarget]
-                bd.storageMode = .shared
+                bd.storageMode = device.readbackStorageMode
                 recordBGRA = (0..<3).compactMap { _ in device.makeTexture(descriptor: bd) }
             }
             if recordBGRA.count == 3, let blit8 = blitPipeline8 {
@@ -600,6 +600,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
                 }
             }
             let frameTexture = readable
+            commands.synchronizeForCPU(frameTexture)
             commands.addCompletedHandler { cb in
                 if cb.status != .error { rec.appendFrame(frameTexture, at: stamp) }
             }
@@ -607,6 +608,7 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
         if let captureTexture, let captureWaiter {
             let format = outputFormat
             let maxWidth = captureMaxWidth
+            commands.synchronizeForCPU(captureTexture)
             commands.addCompletedHandler { cb in
                 captureWaiter.resume(returning: cb.status == .error ? nil : ShaderRenderer.pngData(of: captureTexture, format: format, maxWidth: maxWidth))
             }
@@ -795,8 +797,8 @@ final class ShaderRenderer: NSObject, MTKViewDelegate {
             switch format {
             case .rgba16Float:
                 for c in 0..<3 {
-                    let half = raw.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: i * 8 + c * 2, as: Float16.self) }
-                    rgba[i * 4 + c] = UInt8(max(0, min(1, Float(half))) * 255 + 0.5)
+                    let half = raw.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: i * 8 + c * 2, as: UInt16.self) }
+                    rgba[i * 4 + c] = UInt8(max(0, min(1, halfToFloat(half))) * 255 + 0.5)
                 }
             case .bgra8Unorm, .bgra8Unorm_srgb:
                 rgba[i * 4] = raw[i * 4 + 2]; rgba[i * 4 + 1] = raw[i * 4 + 1]; rgba[i * 4 + 2] = raw[i * 4]

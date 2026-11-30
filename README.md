@@ -51,7 +51,12 @@ Player shaders can also draw the cover, the title and the lyrics themselves:
 
 ## Install
 
-Requires an Apple Silicon Mac with macOS 14.4 or later.
+Requires macOS 14.4 or later.
+
+- **Apple Silicon:** supported.
+- **Intel: experimental.** The app has not been tried on a real Intel Mac yet, only as Intel code on Apple Silicon (Rosetta). Expect lower speed. Recordings default to H.264 there. If something fails, please [open an issue](https://github.com/Junostr05/chroma-shader-engine/issues) with your Mac model.
+
+The same DMG runs on both.
 
 1. Download the DMG from [Releases](https://github.com/Junostr05/chroma-shader-engine/releases).
 2. Drag the app into Applications.
@@ -78,7 +83,7 @@ macOS asks for permission to listen to system audio, which is how shaders react 
 You need Xcode (developed with 27.2; older versions are untested) and Rust.
 
 ```bash
-rustup target add aarch64-apple-darwin
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ```
 
 Build the compiler bridge first. Xcode links its static library but does not build it:

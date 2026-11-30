@@ -37,8 +37,14 @@ nonisolated enum RecordCodec: String, CaseIterable, Identifiable {
     case h264, hevc
 
     static let key = "recordCodec"
+    /// Used until a format is chosen. Intel gets H.264: its H.265 recordings dropped most frames (seen under Rosetta).
+#if arch(x86_64)
+    static let standard = RecordCodec.h264
+#else
+    static let standard = RecordCodec.hevc
+#endif
     static var current: RecordCodec {
-        UserDefaults.standard.string(forKey: key).flatMap(RecordCodec.init) ?? .hevc
+        UserDefaults.standard.string(forKey: key).flatMap(RecordCodec.init) ?? standard
     }
 
     var id: String { rawValue }
@@ -133,7 +139,7 @@ nonisolated final class PreviewRecorder: @unchecked Sendable {
                             var o = bytes + y * rowBytes
                             var i = y * width * 4
                             for _ in 0..<width {
-                                let r = Float(Float16(bitPattern: src[i])), g = Float(Float16(bitPattern: src[i + 1])), b = Float(Float16(bitPattern: src[i + 2]))
+                                let r = halfToFloat(src[i]), g = halfToFloat(src[i + 1]), b = halfToFloat(src[i + 2])
                                 o[0] = UInt8(max(0, min(1, b)) * 255 + 0.5)
                                 o[1] = UInt8(max(0, min(1, g)) * 255 + 0.5)
                                 o[2] = UInt8(max(0, min(1, r)) * 255 + 0.5)

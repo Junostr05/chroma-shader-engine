@@ -309,7 +309,7 @@ struct RecordingPill: View {
 /// The choice of the recording's size and format, for menus.
 struct RecordSettingsPickers: View {
     @AppStorage(RecordResolution.key) private var resolution = RecordResolution.p1080.rawValue
-    @AppStorage(RecordCodec.key) private var codec = RecordCodec.hevc.rawValue
+    @AppStorage(RecordCodec.key) private var codec = RecordCodec.standard.rawValue
 
     var body: some View {
         Picker(tr("Recording Resolution", "Aufnahmeauflösung"), selection: $resolution) {
