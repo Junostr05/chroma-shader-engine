@@ -2,6 +2,20 @@
 
 A native macOS app for writing audio-reactive shaders for Chroma and seeing them run. You write WGSL; the app compiles it to Metal and draws it inside a mock-up of the phone it is meant for, driven by whatever your Mac is playing.
 
+> **Work in progress.** More shader types will be added soon. I will try my best to keep the app up to date.
+
+## Big feature: connect your AI agent (MCP)
+
+The app has a built-in MCP server, so an agent such as Claude Code or Codex can work on your shaders with you, directly in the running app. It can:
+
+- read the shader documentation, then create, edit and validate shaders
+- see the result through snapshots, frame sequences and recordings
+- measure performance and read the logs
+- change parameters, the device and the sound source to test what it wrote
+- go back to earlier versions; every change it makes is saved as one
+
+**To connect:** open **Connect Agents …** in the app menu, turn on agent access, and copy the command shown for Claude Code or Codex. The server only listens on this Mac (127.0.0.1) and requires a secret key. The commands use `python3`.
+
 ## Shader types
 
 The switch above the shader list chooses what you are making. The preview, inspector and documentation follow it.
@@ -24,7 +38,7 @@ The tab bar preview is an approximation: the glass is imitated, the contracted a
 - Version history for every shader
 - Recording at 720p, 1080p or 1440p in H.264 or H.265, and PNG snapshots
 - Full screen visualizer (player shaders), detachable preview and code windows
-- Access for AI agents over MCP
+- **An MCP server for AI agents** (see above)
 - English and German
 
 ## Install
@@ -36,10 +50,6 @@ Requires an Apple Silicon Mac with macOS 14.4 or later.
 3. The app is not notarized, so the first launch needs a right-click on the app and **Open**. If macOS still refuses, allow it under System Settings → Privacy & Security.
 
 macOS asks for permission to listen to system audio, which is how shaders react to your music. Asking Spotify or Music what is playing needs a second permission.
-
-## Connect an agent
-
-Open **Connect Agents …** in the app menu, turn on agent access, and copy the command shown for Claude Code or Codex. The server only listens on this Mac (127.0.0.1) and requires a secret key. The commands use `python3`.
 
 ## Shortcuts
 
